@@ -31,8 +31,7 @@ export interface DiffPalette {
 	removeEmphasisBgAnsi: string;
 }
 
-const ADD_INLINE_EMPHASIS_MIX_RATIO = 0.35;
-const REMOVE_INLINE_EMPHASIS_MIX_RATIO = 0.35;
+const INLINE_EMPHASIS_MIX_RATIO = 0.2;
 export const ANSI_BG_RESET = "\x1b[49m";
 
 export function emphasis(theme: DiffTheme, text: string): string {
@@ -258,22 +257,11 @@ export function readThemeAnsi(
 	return undefined;
 }
 
-/** Dedicated diff-row background slots are authored as theme colors; pi exposes
- * them as fg ANSI, so parse the color and re-emit it as a background. */
-function readDedicatedDiffBgAnsi(theme: DiffTheme, slot: string): string | undefined {
-	const parsed = parseAnsiColorCode(readThemeAnsi(theme, "fg", slot));
-	return parsed ? rgbToBgAnsi(parsed) : undefined;
-}
-
 export function resolveDiffPalette(theme: DiffTheme): DiffPalette {
 	const addRowBgAnsi =
-		readDedicatedDiffBgAnsi(theme, "toolDiffAddedBg") ??
-		readThemeAnsi(theme, "bg", "toolSuccessBg") ??
-		rgbToBgAnsi({ r: 40, g: 50, b: 40 });
+		readThemeAnsi(theme, "bg", "toolSuccessBg") ?? rgbToBgAnsi({ r: 40, g: 50, b: 40 });
 	const removeRowBgAnsi =
-		readDedicatedDiffBgAnsi(theme, "toolDiffRemovedBg") ??
-		readThemeAnsi(theme, "bg", "toolErrorBg") ??
-		rgbToBgAnsi({ r: 60, g: 40, b: 40 });
+		readThemeAnsi(theme, "bg", "toolErrorBg") ?? rgbToBgAnsi({ r: 60, g: 40, b: 40 });
 	const addRowBg = parseAnsiColorCode(addRowBgAnsi) ?? { r: 40, g: 50, b: 40 };
 	const removeRowBg = parseAnsiColorCode(removeRowBgAnsi) ?? { r: 60, g: 40, b: 40 };
 	const addFg = parseAnsiColorCode(readThemeAnsi(theme, "fg", "toolDiffAdded")) ?? {
@@ -286,8 +274,8 @@ export function resolveDiffPalette(theme: DiffTheme): DiffPalette {
 		g: 98,
 		b: 98,
 	};
-	const addEmphasisBg = mixRgb(addRowBg, addFg, ADD_INLINE_EMPHASIS_MIX_RATIO);
-	const removeEmphasisBg = mixRgb(removeRowBg, removeFg, REMOVE_INLINE_EMPHASIS_MIX_RATIO);
+	const addEmphasisBg = mixRgb(addRowBg, addFg, INLINE_EMPHASIS_MIX_RATIO);
+	const removeEmphasisBg = mixRgb(removeRowBg, removeFg, INLINE_EMPHASIS_MIX_RATIO);
 
 	return {
 		addRowBgAnsi,

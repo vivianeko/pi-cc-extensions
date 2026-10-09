@@ -8,6 +8,7 @@ import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
 import {
 	ToolExecutionComponent,
+	Theme,
 	generateDiffString,
 	initTheme,
 } from "@earendil-works/pi-coding-agent";
@@ -75,24 +76,50 @@ test("diff rows use the theme's plain success and error backgrounds", () => {
 	assert.equal(palette.removeRowBgAnsi, "\x1b[48;2;60;40;40m");
 });
 
-test("dedicated diff background slots override the tool backgrounds", () => {
-	const palette = resolveDiffPalette({
-		...theme,
-		getBgAnsi(slot: string) {
-			if (slot === "toolSuccessBg") return "\x1b[48;2;40;50;40m";
-			if (slot === "toolErrorBg") return "\x1b[48;2;60;40;40m";
-			return "";
-		},
-		getFgAnsi(slot: string) {
-			if (slot === "toolDiffAddedBg") return "\x1b[38;2;30;58;40m";
-			if (slot === "toolDiffRemovedBg") return "\x1b[38;2;67;35;43m";
-			if (slot === "toolDiffAdded") return "\x1b[38;2;88;173;88m";
-			return "\x1b[38;2;196;98;98m";
-		},
-	});
+test("cc-dark diffs match the reference backgrounds without mint word highlights", async () => {
+	const source = JSON.parse(
+		await readFile(new URL("../themes/cc-dark.json", import.meta.url), "utf8"),
+	);
+	const colors = Object.fromEntries(
+		Object.entries(source.colors).map(([key, value]) => [
+			key,
+			source.vars[value as string] ?? value,
+		]),
+	);
+	const backgrounds = new Set([
+		"selectedBg",
+		"searchMatchBg",
+		"userMessageBg",
+		"customMessageBg",
+		"toolPendingBg",
+		"toolSuccessBg",
+		"toolErrorBg",
+	]);
+	const referenceTheme = new Theme(
+		Object.fromEntries(Object.entries(colors).filter(([key]) => !backgrounds.has(key))) as any,
+		Object.fromEntries(Object.entries(colors).filter(([key]) => backgrounds.has(key))) as any,
+		"truecolor",
+	);
+	const palette = resolveDiffPalette(referenceTheme);
+	assert.equal(palette.addRowBgAnsi, "\x1b[48;2;2;40;0m");
+	assert.equal(palette.removeRowBgAnsi, "\x1b[48;2;61;1;0m");
+	assert.equal(palette.addEmphasisBgAnsi, "\x1b[48;2;4;71;0m");
+	assert.equal(palette.removeEmphasisBgAnsi, "\x1b[48;2;94;21;20m");
 
-	assert.equal(palette.addRowBgAnsi, "\x1b[48;2;30;58;40m");
-	assert.equal(palette.removeRowBgAnsi, "\x1b[48;2;67;35;43m");
+	const rendered = renderRichToolResult(
+		"edit",
+		{ details: { diff: "@@ -1 +1 @@\n-1|const value = old;\n+1|const value = new;" }, content: [] },
+		{ expanded: true },
+		referenceTheme,
+		{ args: { path: "sample.ts" } },
+		new WriteExecutionMetadataStore(),
+	);
+	const text = output(rendered).join("\n");
+	assert.ok(text.includes(palette.addRowBgAnsi));
+	assert.ok(text.includes(palette.removeRowBgAnsi));
+	assert.ok(text.includes(palette.addEmphasisBgAnsi));
+	assert.ok(text.includes(palette.removeEmphasisBgAnsi));
+	assert.match(stripVTControlCharacters(text), /const value/);
 });
 
 test("rich diff routes only successful edit/write results in on mode", () => {
