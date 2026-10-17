@@ -1,71 +1,46 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { installDefaultMode, type DefaultModeHooks } from "./renderer/default-mode.ts";
-import {
-	installToolMouseInteraction,
-	scheduleSessionRender,
-	teardownToolMouseInteraction,
-} from "./renderer/mouse/interaction.ts";
-import { getToolMouseTui } from "./renderer/mouse/scroll.ts";
-import { installWriteOverride, WriteExecutionMetadataStore } from "./renderer/tool/diff/index.ts";
-import { installToolGrouping, type ToolGroupingHooks } from "./renderer/tool/grouping.ts";
-import { clearAllAnimations } from "./renderer/tool/result.ts";
+import { config } from "./config/config.ts";
 
-/**
- * Focused package entry point for the managed dotfiles setup.
- *
- * Keep grouped tool cards, click-to-expand behavior, and rich diffs without
- * replacing Pi's header, footer, thinking, Markdown, context, or autocomplete.
- */
+// shell
+import piAliases from "./feature/shell/aliases.ts";
+import { installFlushDockedBash } from "./feature/shell/flush-docked-bash.ts";
+import customFooter from "./feature/shell/footer.ts";
+import { applyPromptEditor } from "./feature/shell/prompt-editor.ts";
+import piStartupHeader, { installEarlyStartupHeader } from "./feature/shell/startup-header.ts";
+import workingMessage from "./feature/shell/working-message.ts";
+
+// feature
+import agentAutocomplete from "./feature/reference/subagent.ts";
+import agentSummary from "./feature/agent-summary/index.ts";
+import context from "./feature/context.ts";
+import sessionReference from "./feature/reference/index.ts";
+import { installCompactThinking } from "./feature/compact-thinking.ts";
+
+// renderer
+import claudeCodeStyle, { getCompactThinkingConfig } from "./renderer/index.ts";
+import markdownEnhance from "./renderer/markdown-enhance.ts";
+
 export default function (pi: ExtensionAPI): void {
-	const writeExecutionMetadata = new WriteExecutionMetadataStore();
-	const mouseOwner = {};
-	let renderer: DefaultModeHooks | undefined;
-	let grouping: ToolGroupingHooks | undefined;
+	// shell chrome
+	if (config.enableAliases) piAliases(pi);
+	installFlushDockedBash();
+	installEarlyStartupHeader();
+	piStartupHeader(pi);
+	if (config.enableWorkingMessage) workingMessage(pi);
+	customFooter(pi);
 
-	function refreshGrouping(ctx?: any): void {
-		grouping?.refresh(getToolMouseTui());
-		ctx?.ui?.requestRender?.(true);
-	}
-
-	function ensureRenderer(ctx: any): void {
-		if (renderer || ctx?.mode !== "tui" || !ctx?.hasUI) return;
-		renderer = installDefaultMode(writeExecutionMetadata);
-		grouping = installToolGrouping(() => true);
-	}
-
-	function bindTui(ctx: any): void {
-		ensureRenderer(ctx);
-		if (ctx?.mode !== "tui" || !ctx?.hasUI) return;
-		installToolMouseInteraction(ctx, mouseOwner);
-		grouping?.setTheme(ctx.ui.theme);
-		refreshGrouping(ctx);
-		scheduleSessionRender(() => refreshGrouping(ctx));
-	}
-
-	pi.on("session_start", async (_event, ctx) => {
-		installWriteOverride(pi, writeExecutionMetadata);
-		bindTui(ctx);
+	// 输入框 ❯ 提示符：session_start 时按配置应用；setEditorComponent 是一次性替换。
+	pi.on("session_start", (_event, ctx) => {
+		applyPromptEditor(ctx);
 	});
 
-	pi.on("session_compact", async (_event, ctx) => {
-		bindTui(ctx);
-	});
+	// render stack：thinking controller 直接交给 style 作 query
+	markdownEnhance(pi);
+	claudeCodeStyle(pi, undefined, installCompactThinking(pi, getCompactThinkingConfig()));
 
-	pi.on("session_tree", async (_event, ctx) => {
-		bindTui(ctx);
-	});
-
-	pi.on("tool_execution_start", async (_event, ctx) => {
-		grouping?.setTheme(ctx.ui.theme);
-	});
-
-	pi.on("session_shutdown", async () => {
-		writeExecutionMetadata.clear();
-		teardownToolMouseInteraction(mouseOwner);
-		renderer?.shutdown();
-		grouping?.shutdown();
-		renderer = undefined;
-		grouping = undefined;
-		clearAllAnimations();
-	});
+	// features
+	if (config.enableContextCommand) context(pi);
+	if (config.enableSessionReference) sessionReference(pi);
+	if (config.enableSubagentAutocomplete) agentAutocomplete(pi);
+	if (config.enableAgentSummary) agentSummary(pi);
 }

@@ -8,7 +8,6 @@ import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
 import {
 	ToolExecutionComponent,
-	Theme,
 	generateDiffString,
 	initTheme,
 } from "@earendil-works/pi-coding-agent";
@@ -19,13 +18,13 @@ import {
 	renderEditDiffResult,
 	renderWriteDiffResult,
 } from "../extensions/renderer/tool/diff/diff-renderer.ts";
-import { resolveDiffPalette } from "../extensions/renderer/tool/diff/diff-palette.ts";
 import { normalizeConfig } from "../extensions/config/config.ts";
 
 initTheme("dark");
 import {
 	DEFAULT_TOOL_DISPLAY_CONFIG,
 	installWriteOverride,
+	ownsWriteTool,
 	renderRichToolResult,
 	WriteExecutionMetadataStore,
 	type ToolDisplayConfig,
@@ -53,75 +52,6 @@ function output(component: any, width = 100): string[] {
 	return component.render(width);
 }
 
-function isFrameLine(line: string): boolean {
-	return /^─+$/.test(stripVTControlCharacters(line).trim());
-}
-
-test("diff rows use the theme's plain success and error backgrounds", () => {
-	const palette = resolveDiffPalette({
-		...theme,
-		getBgAnsi(slot: string) {
-			if (slot === "toolSuccessBg") return "\x1b[48;2;40;50;40m";
-			if (slot === "toolErrorBg") return "\x1b[48;2;60;40;40m";
-			return "";
-		},
-		getFgAnsi(slot: string) {
-			if (slot === "toolDiffAdded") return "\x1b[38;2;88;173;88m";
-			if (slot === "toolDiffRemoved") return "\x1b[38;2;196;98;98m";
-			return "";
-		},
-	});
-
-	assert.equal(palette.addRowBgAnsi, "\x1b[48;2;40;50;40m");
-	assert.equal(palette.removeRowBgAnsi, "\x1b[48;2;60;40;40m");
-});
-
-test("cc-dark diffs match the reference backgrounds without mint word highlights", async () => {
-	const source = JSON.parse(
-		await readFile(new URL("../themes/cc-dark.json", import.meta.url), "utf8"),
-	);
-	const colors = Object.fromEntries(
-		Object.entries(source.colors).map(([key, value]) => [
-			key,
-			source.vars[value as string] ?? value,
-		]),
-	);
-	const backgrounds = new Set([
-		"selectedBg",
-		"searchMatchBg",
-		"userMessageBg",
-		"customMessageBg",
-		"toolPendingBg",
-		"toolSuccessBg",
-		"toolErrorBg",
-	]);
-	const referenceTheme = new Theme(
-		Object.fromEntries(Object.entries(colors).filter(([key]) => !backgrounds.has(key))) as any,
-		Object.fromEntries(Object.entries(colors).filter(([key]) => backgrounds.has(key))) as any,
-		"truecolor",
-	);
-	const palette = resolveDiffPalette(referenceTheme);
-	assert.equal(palette.addRowBgAnsi, "\x1b[48;2;2;40;0m");
-	assert.equal(palette.removeRowBgAnsi, "\x1b[48;2;61;1;0m");
-	assert.equal(palette.addEmphasisBgAnsi, "\x1b[48;2;4;71;0m");
-	assert.equal(palette.removeEmphasisBgAnsi, "\x1b[48;2;94;21;20m");
-
-	const rendered = renderRichToolResult(
-		"edit",
-		{ details: { diff: "@@ -1 +1 @@\n-1|const value = old;\n+1|const value = new;" }, content: [] },
-		{ expanded: true },
-		referenceTheme,
-		{ args: { path: "sample.ts" } },
-		new WriteExecutionMetadataStore(),
-	);
-	const text = output(rendered).join("\n");
-	assert.ok(text.includes(palette.addRowBgAnsi));
-	assert.ok(text.includes(palette.removeRowBgAnsi));
-	assert.ok(text.includes(palette.addEmphasisBgAnsi));
-	assert.ok(text.includes(palette.removeEmphasisBgAnsi));
-	assert.match(stripVTControlCharacters(text), /const value/);
-});
-
 test("rich diff routes only successful edit/write results in on mode", () => {
 	for (const mode of ["on", "off"] as const) {
 		assert.equal(shouldRenderRichDiff(mode, "edit", false), mode === "on");
@@ -148,10 +78,6 @@ test("edit rich diff is width-safe and honors collapsed/expanded limits", () => 
 	const collapsedLines = output(collapsed, 32);
 	assert.ok(collapsedLines.some((line) => line.includes("more")));
 	assert.ok(collapsedLines.every((line) => visibleWidth(line) <= 32));
-	assert.ok(
-		collapsedLines.every((line) => !isFrameLine(line)),
-		"unified diffs have no frame rows",
-	);
 
 	const expanded = renderRichToolResult(
 		"edit",
@@ -162,6 +88,72 @@ test("edit rich diff is width-safe and honors collapsed/expanded limits", () => 
 		store,
 	);
 	assert.ok(output(expanded, 32).length > collapsedLines.length);
+});
+
+test("expanded long edit diff shows every line instead of a remainder hint", () => {
+	const diff = ["@@ -1,80 +1,80 @@"];
+	for (let index = 1; index <= 80; index++) {
+		diff.push(`-${index}|old value ${index}`, `+${index}|new value ${index}`);
+	}
+	const render = (expanded: boolean) =>
+		output(
+			renderRichToolResult(
+				"edit",
+				{ details: { diff: diff.join("\n") }, content: [] },
+				{ expanded },
+				theme,
+				{ args: { path: "sample.ts" } },
+				new WriteExecutionMetadataStore(),
+			),
+			80,
+		).map(stripVTControlCharacters);
+
+	const collapsed = render(false);
+	assert.ok(
+		collapsed.some((line) => line.includes("more diff lines")),
+		"collapsed body caps and keeps the remainder hint",
+	);
+
+	const expanded = render(true);
+	assert.ok(
+		expanded.some((line) => line.includes("old value 80")),
+		"expanded body renders the whole diff",
+	);
+	assert.ok(
+		!expanded.some((line) => line.includes("click to show more")),
+		"expanded body has no remainder hint",
+	);
+});
+
+test("collapsed diff declares only its remainder row as the expand entry", () => {
+	const diff = ["@@ -1,30 +1,30 @@"];
+	// 正文里出现与 remainder 同款的文案，不能变成展开入口。
+	diff.push("+   ↳ 2 lines returned · click to show more");
+	for (let index = 2; index <= 30; index++) diff.push(`+code line ${index}`);
+
+	const collapsed: any = renderEditDiffResult(
+		{ diff: diff.join("\n") },
+		{ expanded: false },
+		DEFAULT_TOOL_DISPLAY_CONFIG,
+		theme,
+		"",
+	);
+	const rows = (collapsed.render(90) as string[]).map(stripVTControlCharacters);
+	const body = rows.find((line) => line.includes("2 lines returned"));
+	const hint = rows.find((line) => line.includes("more diff lines"));
+	assert.ok(body && hint, "collapsed body renders both rows");
+	assert.equal(collapsed.isCollapsedHintLine(body), false, "body text is not the entry");
+	assert.equal(collapsed.isCollapsedHintLine(hint), true, "remainder row is the entry");
+
+	const expanded: any = renderEditDiffResult(
+		{ diff: diff.join("\n") },
+		{ expanded: true },
+		DEFAULT_TOOL_DISPLAY_CONFIG,
+		theme,
+		"",
+	);
+	expanded.render(90);
+	assert.equal(expanded.isCollapsedHintLine(hint), false, "expanded diff has no entry");
 });
 
 test("pi omissions use split number gutters and omit the terminal marker", () => {
@@ -253,12 +245,19 @@ test("pi intermediate omissions retain split number gutters", () => {
 	);
 });
 
-test("edit/write collapsed diff hints switch from muted to white text on hover", () => {
+test("edit/write collapsed diff hints switch from dim to white text on hover", () => {
 	let hovered = false;
 	const hoverTheme = {
 		...theme,
 		fg(color: string, text: string) {
-			const code = color === "muted" ? "\x1b[90m" : color === "text" ? "\x1b[97m" : "\x1b[37m";
+			const code =
+				color === "muted"
+					? "\x1b[90m"
+					: color === "dim"
+						? "\x1b[94m"
+						: color === "text"
+							? "\x1b[97m"
+							: "\x1b[37m";
 			return `${code}${text}\x1b[39m`;
 		},
 	};
@@ -276,10 +275,10 @@ test("edit/write collapsed diff hints switch from muted to white text on hover",
 		"",
 	);
 	const hint = () => output(component).find((line) => line.includes("click to show more")) ?? "";
-	assert.match(hint(), /\x1b\[90m/, "resting edit hint uses muted color");
+	assert.match(hint(), /\x1b\[94m/, "resting edit hint uses dim color");
 	hovered = true;
-	assert.match(hint(), /\x1b\[90m[^\n]*• [^\n]*\x1b\[39m\x1b\[97mclick to show more/);
-	assert.doesNotMatch(hint(), /\x1b\[97m[^\n]*•/, "edit separator dot stays muted");
+	assert.match(hint(), /\x1b\[90m[^\n]*· [^\n]*\x1b\[39m\x1b\[97mclick to show more/);
+	assert.doesNotMatch(hint(), /\x1b\[97m[^\n]*·/, "edit separator dot stays muted");
 
 	hovered = false;
 	const writeComponent = renderWriteDiffResult(
@@ -296,10 +295,10 @@ test("edit/write collapsed diff hints switch from muted to white text on hover",
 	);
 	const writeHint = () =>
 		output(writeComponent).find((line) => line.includes("click to show more")) ?? "";
-	assert.match(writeHint(), /\x1b\[90m/, "resting write hint uses muted color");
+	assert.match(writeHint(), /\x1b\[94m/, "resting write hint uses dim color");
 	hovered = true;
-	assert.match(writeHint(), /\x1b\[90m[^\n]*• [^\n]*\x1b\[39m\x1b\[97mclick to show more/);
-	assert.doesNotMatch(writeHint(), /\x1b\[97m[^\n]*•/, "write separator dot stays muted");
+	assert.match(writeHint(), /\x1b\[90m[^\n]*· [^\n]*\x1b\[39m\x1b\[97mclick to show more/);
+	assert.doesNotMatch(writeHint(), /\x1b\[97m[^\n]*·/, "write separator dot stays muted");
 });
 
 test("diff indicator mode live-updates on the same component via config getter", () => {
@@ -309,7 +308,6 @@ test("diff indicator mode live-updates on the same component via config getter",
 		diffViewMode: "unified",
 		diffIndicatorMode: "classic",
 		editDiffCollapsedLines: 80,
-		expandedPreviewMaxLines: 200,
 	};
 	const component = renderRichToolResult(
 		"edit",
@@ -329,7 +327,7 @@ test("diff indicator mode live-updates on the same component via config getter",
 	assert.match(classicText, /\+.*added line/, "classic mode uses +/- content markers");
 	assert.doesNotMatch(
 		classicText,
-		/• \d+ hunks? • \d+ files?/,
+		/· \d+ hunks? · \d+ files?/,
 		"unified headers omit redundant hunk and file counts",
 	);
 
@@ -350,15 +348,12 @@ test("diff indicator mode live-updates on the same component via config getter",
 	);
 });
 
-test("split diff uses plain theme success and error backgrounds for changed rows", () => {
-	const successBackground = "\x1b[48;2;1;2;3m";
-	const errorBackground = "\x1b[48;2;4;5;6m";
+test("split diff keeps the panel transparent while highlighting changed rows", () => {
+	const panelBackground = "\x1b[48;2;1;2;3m";
 	const ansiTheme = {
 		...theme,
 		getBgAnsi(color: string) {
-			if (color === "toolSuccessBg") return successBackground;
-			if (color === "toolErrorBg") return errorBackground;
-			return undefined;
+			return color === "toolSuccessBg" ? panelBackground : undefined;
 		},
 	} as any;
 	const rendered = renderRichToolResult(
@@ -373,8 +368,8 @@ test("split diff uses plain theme success and error backgrounds for changed rows
 		new WriteExecutionMetadataStore(),
 	);
 	const text = output(rendered, 140).join("\n");
-	assert.equal(text.includes(successBackground), true);
-	assert.equal(text.includes(errorBackground), true);
+	assert.equal(text.includes(panelBackground), false);
+	assert.match(text, /\x1b\[48;2;/);
 });
 
 test("final edit/write diff output removes terminal command injection", () => {
@@ -548,96 +543,50 @@ test("write metadata is bounded, clearable, and failures do not retain entries",
 	assert.equal(store.get("failed"), undefined);
 });
 
-test("write collapsed preview uses writeDiffCollapsedLines independently of edit", () => {
-	const lines = Array.from({ length: 40 }, (_, index) => `const value${index} = ${index}`).join(
-		"\n",
-	);
+test("a completed write reports UTF-8 bytes and keeps metadata after abort", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "ccstyle-write-abort-"));
+	const path = join(directory, "target.txt");
 	const store = new WriteExecutionMetadataStore();
-	store.set("write", { fileExistedBeforeWrite: false });
-	const write = renderRichToolResult(
-		"write",
-		{ content: [{ type: "text", text: "ok" }] },
-		{ expanded: false },
-		theme,
-		{ toolCallId: "write", args: { path: "new.ts", content: lines } },
-		store,
-		{
-			...DEFAULT_TOOL_DISPLAY_CONFIG,
-			editDiffCollapsedLines: 24,
-			writeDiffCollapsedLines: 4,
+	let abortReads = 0;
+	const signal = {
+		get aborted() {
+			abortReads++;
+			return abortReads >= 4;
 		},
-	);
-	const writeLines = output(write);
-	const writeText = stripVTControlCharacters(writeLines.join("\n"));
-	assert.ok(
-		writeLines.every((line) => !isFrameLine(line)),
-		"unified write diffs have no frame rows",
-	);
-	assert.match(writeText, /created/);
-	assert.match(writeText, /more/);
-	assert.match(writeText, /const value0 = 0/);
-	assert.doesNotMatch(writeText, /const value10 = 10/);
+	} as AbortSignal;
+	try {
+		await writeFile(path, "before");
+		const result = await executeWriteWithMetadata(
+			store,
+			"completed",
+			{ path, content: "你好" },
+			signal,
+			directory,
+		);
+		assert.equal(await readFile(path, "utf8"), "你好");
+		assert.equal(store.get("completed")?.previousContent, "before");
+		assert.match(result.content[0]?.text ?? "", /6 bytes/);
+		assert.equal(abortReads, 3);
 
-	const editDiff = ["@@ -1,40 +1,40 @@"];
-	for (let index = 1; index <= 40; index++) {
-		editDiff.push(`-${index}|old value ${index}`, `+${index}|new value ${index}`);
+		const empty = await executeWriteWithMetadata(
+			store,
+			"empty",
+			{ path, content: "" },
+			undefined,
+			directory,
+		);
+		const ascii = await executeWriteWithMetadata(
+			store,
+			"ascii",
+			{ path, content: "ab" },
+			undefined,
+			directory,
+		);
+		assert.match(empty.content[0]?.text ?? "", /0 bytes/);
+		assert.match(ascii.content[0]?.text ?? "", /2 bytes/);
+	} finally {
+		await rm(directory, { recursive: true, force: true });
 	}
-	const edit = renderRichToolResult(
-		"edit",
-		{ details: { diff: editDiff.join("\n") }, content: [] },
-		{ expanded: false },
-		theme,
-		{ args: { path: "sample.ts" } },
-		store,
-		{
-			...DEFAULT_TOOL_DISPLAY_CONFIG,
-			editDiffCollapsedLines: 24,
-			writeDiffCollapsedLines: 0,
-		},
-	);
-	const editText = stripVTControlCharacters(output(edit).join("\n"));
-	assert.match(editText, /value 1/);
-	assert.match(editText, /more/);
-	assert.doesNotMatch(editText, /\+40 -0/, "edit must not use write stats-only collapse");
-});
-
-test("writeDiffCollapsedLines 0 shows stats only until expanded", () => {
-	const lines = Array.from({ length: 40 }, (_, index) => `const value${index} = ${index}`).join(
-		"\n",
-	);
-	const store = new WriteExecutionMetadataStore();
-	store.set("write", { fileExistedBeforeWrite: false });
-	const display: ToolDisplayConfig = {
-		...DEFAULT_TOOL_DISPLAY_CONFIG,
-		writeDiffCollapsedLines: 0,
-	};
-	const collapsed = renderRichToolResult(
-		"write",
-		{ content: [{ type: "text", text: "ok" }] },
-		{ expanded: false },
-		theme,
-		{ toolCallId: "write", args: { path: "new.ts", content: lines } },
-		store,
-		() => display,
-	);
-	const collapsedText = output(collapsed).join("\n");
-	assert.match(collapsedText, /created/);
-	assert.match(collapsedText, /more/);
-	assert.doesNotMatch(collapsedText, /const value/);
-	assert.doesNotMatch(collapsedText, /\+40 -0/, "stats stay on the title, not the result line");
-
-	const expanded = renderRichToolResult(
-		"write",
-		{ content: [{ type: "text", text: "ok" }] },
-		{ expanded: true },
-		theme,
-		{ toolCallId: "write", args: { path: "new.ts", content: lines } },
-		store,
-		() => display,
-	);
-	const expandedText = stripVTControlCharacters(output(expanded).join("\n"));
-	assert.match(expandedText, /const value0 = 0/);
-	assert.match(expandedText, /const value1 = 1/);
 });
 
 test("default-mode write collapsed uses title stats and created hint", () => {
@@ -660,9 +609,10 @@ test("default-mode write collapsed uses title stats and created hint", () => {
 		const text = output(write, 120)
 			.join("\n")
 			.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "");
-		assert.match(text, /Write out\.ts \(\+1 -0\)/);
-		assert.match(text, /↳ created/);
-		assert.doesNotMatch(text, /\bok\b/);
+		// 折叠 0 行预览时计数在正文那行，标题不重复。
+		assert.doesNotMatch(text, /Write out\.ts \(\+\d+ -\d+\)/);
+		assert.match(text, /↳ diff \+1 -0 · created · click to show more/);
+		assert.doesNotMatch(text, /▌/);
 	} finally {
 		config.mode = previousMode;
 		hooks.shutdown();
@@ -721,4 +671,64 @@ test("insetComponent strictly clamps lines within given width even with arrow ma
 		}
 		assert.equal(visibleWidth(lines[1]), width, "non-arrow body keeps the full width after indent");
 	}
+});
+
+/** 内置 write 归还所有权，避免影响后续用例。 */
+function restoreBuiltinWriteOwnership(): void {
+	installWriteOverride({
+		getAllTools: () => [
+			{ name: "write", sourceInfo: { source: "builtin", path: "<builtin:write>" } },
+		],
+		registerTool: () => {},
+	} as any);
+}
+
+test("external write owner disables rich diff instead of degrading every card", () => {
+	const registered: unknown[] = [];
+	const notices: string[] = [];
+	const store = new WriteExecutionMetadataStore();
+	try {
+		installWriteOverride(
+			{
+				getAllTools: () => [
+					{ name: "write", sourceInfo: { source: "extension", path: "sol-pi/action-fusion" } },
+				],
+				registerTool: (tool: unknown) => registered.push(tool),
+			} as any,
+			store,
+			(owner) => notices.push(owner.path),
+		);
+
+		assert.deepEqual(registered, [], "让位后不再注册 write");
+		assert.equal(ownsWriteTool(), false);
+		assert.equal(
+			renderRichToolResult(
+				"write",
+				{ content: [] },
+				{},
+				theme,
+				{ args: { path: "a.ts" }, toolCallId: "w-external" },
+				store,
+			),
+			undefined,
+			"让位后交回普通结果行，不再输出 unavailable 卡片",
+		);
+		assert.deepEqual(notices, ["sol-pi/action-fusion"], "提示冲突来源");
+	} finally {
+		restoreBuiltinWriteOwnership();
+	}
+
+	assert.equal(ownsWriteTool(), true, "内置 write 恢复后继续提供富 diff");
+	// 恢复后缺元数据仍是 ccstyle 自己的降级提示（真异常，不是冲突）。
+	assert.notEqual(
+		renderRichToolResult(
+			"write",
+			{ content: [] },
+			{},
+			theme,
+			{ args: { path: "a.ts" }, toolCallId: "w-restored" },
+			store,
+		),
+		undefined,
+	);
 });

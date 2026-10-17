@@ -1,9 +1,10 @@
 /**
  * 自定义底栏：chips + zentui 图标/句子
  *
- * 第一行：model  thinking · ██████░░░░ 45%/200k · 󰆼 42% · $0.01 · 用户排到 line1 的插件芯片
- * 第二行：cwd in session on  branch (+16 −1) · 用户排到 line2 的插件芯片
- * 第三行：仅当 line3 有可见插件芯片时出现
+ * 默认第一行：model  thinking · ██████░░░░ 45%/200k · 󰆼 42% · $0.01 · pi-usage · 其余 line1 芯片
+ * 默认第二行：cwd in session ·  branch (+16 −1) · 其余 line2 芯片
+ * 第三行：仅当 line3 有可见芯片时出现
+ * model / context / cache / rate / cost / cwd / git 与插件芯片同一套排布，可换行、调序、隐藏
  *
  *  - line1 短芯片，· 分隔；缓存用 zentui 󰆼，费用 success
  *  - line2 用 zentui 句式 in / on + 
@@ -14,35 +15,96 @@
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth } from "@earendil-works/pi-tui";
-import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { config } from "../../config/config.ts";
 import { stripAnsi } from "../../utils/ansi-text.ts";
+import { formatFooterCost } from "./footer-currency.ts";
+import { formatTokenCount } from "../../utils/format.ts";
 import {
+	FOOTER_CACHE_KEY,
+	FOOTER_CONTEXT_KEY,
+	FOOTER_COST_KEY,
+	FOOTER_CWD_KEY,
+	FOOTER_GIT_KEY,
+	FOOTER_MODEL_KEY,
+	FOOTER_RATE_KEY,
 	PI_USAGE_KEY,
+	isBuiltinFooterKey,
 	isSkippedFooterStatusKey,
 	resolveFooterChipLayout,
 	visibleFooterPluginTexts,
 	type FooterChipLayout,
 } from "./footer-layout.ts";
+import { createGitStatsRefresher, readGitStats, type GitStats } from "./git-stats.ts";
+import { MCP_STATUS_KEY, buildMcpChip } from "./mcp-chip.ts";
+import { inputTextIndent } from "./prompt-editor.ts";
+import { currentTtftMs, displayTokenRate, formatTokenRate } from "./token-rate.ts";
+
+export { parseGitStats } from "./git-stats.ts";
 
 const GIT_REFRESH_INTERVAL_MS = 10_000;
 const USAGE_REFRESH_INTERVAL_MS = 5 * 60 * 1000;
+// 后台连接 MCP 服务器不会触发 footer 重绘，靠这个兜底轮询把芯片刷出来
+const MCP_REFRESH_INTERVAL_MS = 5_000;
 const USAGE_TIMEOUT_MS = 15_000;
 // zentui NERD_DEFAULT_ICONS：git / cacheHit。无 Nerd Font 时留空，只保留文字。
 export const FOOTER_NERD_ICON_GIT = "";
 export const FOOTER_NERD_ICON_CACHE = "󰆼";
 
-export function footerGlyphs(nerdIcons: boolean): { git: string; cache: string } {
+// md power-plug：MCP 服务器连接数
+export const FOOTER_NERD_ICON_MCP = "\u{f06a5}";
+
+export function footerGlyphs(nerdIcons: boolean): { git: string; cache: string; mcp: string } {
 	return nerdIcons
-		? { git: FOOTER_NERD_ICON_GIT, cache: FOOTER_NERD_ICON_CACHE }
-		: { git: "", cache: "" };
+		? { git: FOOTER_NERD_ICON_GIT, cache: FOOTER_NERD_ICON_CACHE, mcp: FOOTER_NERD_ICON_MCP }
+		: { git: "", cache: "", mcp: "" };
 }
 
-type GitStats = { add: number; del: number };
+/**
+ * 思考等级的填充圆标：等级越高填得越满。
+ * 全部取自同一圆径的几何圆，避开占位虚线圆和偏小的半圆。
+ */
+const EFFORT_SYMBOL: Record<string, string> = {
+	minimal: "\u25cb",
+	low: "\u25ce",
+	medium: "\u25d4",
+	high: "\u25d5",
+	xhigh: "\u25c9",
+	max: "\u25cf",
+};
+
+/** 模型名后直接接圆标和等级，中间不用分隔点。 */
+export function modelChip(
+	theme: { fg: (color: string, text: string) => string },
+	modelLabel: string,
+	level: string,
+	thinkingColor: (text: string) => string,
+): string {
+	const symbol = EFFORT_SYMBOL[level];
+	if (!symbol) return theme.fg("accent", modelLabel);
+	return `${theme.fg("accent", modelLabel)} ${thinkingColor(`${symbol} ${level}`)}`;
+}
+
+/** git 状态符号按职能分色：冲突/落后 error，修改 warning，未跟踪 muted，领先 success。 */
+export function colorGitStatus(
+	theme: { fg: (color: string, text: string) => string },
+	status: string,
+): string {
+	let out = "";
+	let color = "dim";
+	for (const ch of status) {
+		if (ch === "=" || ch === "\u21e3") color = "error";
+		else if (ch === "!") color = "warning";
+		else if (ch === "?") color = "muted";
+		else if (ch === "\u21e1") color = "success";
+		else if (!/[0-9]/.test(ch)) color = "dim";
+		out += theme.fg(color, ch);
+	}
+	return out;
+}
 
 type XaiFooterReport = {
 	buckets?: Array<{
@@ -54,19 +116,6 @@ type XaiFooterReport = {
 	}>;
 	metrics?: Array<{ id?: string; value?: unknown }>;
 };
-
-export function parseGitStats(stdout: string): GitStats {
-	let add = 0;
-	let del = 0;
-	for (const line of stdout.split("\n")) {
-		const match = line.match(/^(\d+)\s+(\d+)/);
-		if (match) {
-			add += Number(match[1]);
-			del += Number(match[2]);
-		}
-	}
-	return { add, del };
-}
 
 export function formatXaiFooterChip(report: XaiFooterReport): string | undefined {
 	const included = report.buckets?.find((b) => b.id === "included-allowance");
@@ -97,15 +146,24 @@ export function formatXaiFooterChip(report: XaiFooterReport): string | undefined
 
 const cachedExtensionStatuses = new Map<string, string>();
 let cachedLocalUsageText = "";
+/** 本包推算的内置 MCP 芯片（含 nerd 图标）；空字符串表示不显示。 */
+let cachedMcpChip = "";
 
-/** 面板用：当前 setStatus 文案 + 本包 pi-usage（无文案时为空字符串）。 */
+/** 别的扩展（pi-mcp-adapter）自己写了 mcp 状态时不画，避免两个芯片。 */
+function ownMcpChip(): string {
+	return cachedMcpChip && !cachedExtensionStatuses.has(MCP_STATUS_KEY) ? cachedMcpChip : "";
+}
+
+/** 面板用：当前 setStatus 文案 + 本包 pi-usage / MCP（无文案时为空字符串）。内置项由配置保证在列表里。 */
 export function getFooterStatusSnapshot(): Map<string, string> {
 	const out = new Map<string, string>();
 	for (const [key, text] of cachedExtensionStatuses) {
-		if (isSkippedFooterStatusKey(key)) continue;
+		if (isSkippedFooterStatusKey(key) || isBuiltinFooterKey(key)) continue;
 		out.set(key, text);
 	}
 	out.set(PI_USAGE_KEY, cachedLocalUsageText);
+	const mcpChip = ownMcpChip();
+	if (mcpChip) out.set(MCP_STATUS_KEY, mcpChip);
 	return out;
 }
 
@@ -165,8 +223,16 @@ function colorUsageChip(theme: any, text: string): string {
 }
 
 let currentTui: any = undefined;
-let refreshCurrentGitStats: (() => void) | undefined;
+let refreshCurrentGitStats: ((reset?: boolean) => void) | undefined;
+
+/** Apply a /ccstyle Git mode change immediately, without recreating the footer. */
+export function refreshFooterGitStats(): void {
+	refreshCurrentGitStats?.(true);
+}
 let refreshCurrentUsage: (() => void) | undefined;
+let refreshCurrentMcpChip: (() => void) | undefined;
+/** 工具/命令列表在 pi API 上，而 footer 工厂只拿得到 ctx，加载时记下来。 */
+let extensionApi: Pick<ExtensionAPI, "getAllTools" | "getCommands"> | undefined;
 
 const createCustomFooterFactory =
 	(ctx: ExtensionContext) => (tui: any, theme: any, footerData: any) => {
@@ -174,33 +240,23 @@ const createCustomFooterFactory =
 		const sep = theme.fg("muted", " · ");
 		const joinChips = (parts: string[]) => parts.filter(Boolean).join(sep);
 		let gitStats: GitStats | undefined;
-		let gitRefreshRunning = false;
 		let localUsageChip = "";
 		let usageGeneration = 0;
 		let usageAbort: AbortController | undefined;
 		let disposed = false;
 
-		// 查询在 render 外执行，保留旧值；仅统计结果真正变化时重绘，避免周期性清零抖动。
-		const refreshGitStats = () => {
-			if (gitRefreshRunning || disposed) return;
-			gitRefreshRunning = true;
-			execFile(
-				"git",
-				["diff", "--numstat", "HEAD"],
-				{ cwd: ctx.cwd, timeout: 2000 },
-				(err, stdout) => {
-					gitRefreshRunning = false;
-					if (err || disposed) return;
-					const next = parseGitStats(stdout);
-					if (gitStats?.add === next.add && gitStats.del === next.del) return;
-					gitStats = next;
-					tui.requestRender();
-				},
-			);
-		};
-		refreshCurrentGitStats = refreshGitStats;
-		refreshGitStats();
-		const gitRefreshTimer = setInterval(refreshGitStats, GIT_REFRESH_INTERVAL_MS);
+		// 查询在 render 外执行；模式/分支变化清旧值，普通轮询只在统计变化时重绘。
+		const gitRefresher = createGitStatsRefresher({
+			getMode: () => config.footerGitStatsMode,
+			query: (mode, signal) => readGitStats(ctx.cwd, mode, signal),
+			onChange: (next) => {
+				gitStats = next;
+				tui.requestRender();
+			},
+		});
+		refreshCurrentGitStats = gitRefresher.refresh;
+		gitRefresher.refresh();
+		const gitRefreshTimer = setInterval(() => gitRefresher.refresh(), GIT_REFRESH_INTERVAL_MS);
 		gitRefreshTimer.unref?.();
 
 		const refreshUsage = () => {
@@ -281,19 +337,28 @@ const createCustomFooterFactory =
 		const usageRefreshTimer = setInterval(refreshUsage, USAGE_REFRESH_INTERVAL_MS);
 		usageRefreshTimer.unref?.();
 
-		// 分支变化时同步更新分支名和相对 HEAD 的统计。
+		// 内置 MCP 的状态不经 setStatus 暴露，只能轮询 pi API 与 mcp.json 推算
+		const refreshMcp = () => {
+			if (disposed) return;
+			const chip = buildMcpChip(ctx, extensionApi);
+			const glyph = footerGlyphs(config.footerNerdIcons).mcp;
+			const next = chip ? `${glyph ? `${glyph} ` : ""}${chip}` : "";
+			if (cachedMcpChip === next) return;
+			cachedMcpChip = next;
+			tui.requestRender();
+		};
+		refreshCurrentMcpChip = refreshMcp;
+		refreshMcp();
+		const mcpRefreshTimer = setInterval(refreshMcp, MCP_REFRESH_INTERVAL_MS);
+		mcpRefreshTimer.unref?.();
+
+		// 分支变化时重新选择基准，并拒绝旧分支的异步查询结果。
 		const unsubBranch = footerData.onBranchChange(() => {
-			refreshGitStats();
+			gitRefresher.refresh(true);
 			tui.requestRender();
 		});
 
-		const fmt = (n: number): string => {
-			if (n < 1000) return `${n}`;
-			if (n < 10000) return `${(n / 1000).toFixed(1)}k`;
-			if (n < 1000000) return `${Math.round(n / 1000)}k`;
-			if (n < 10000000) return `${(n / 1000000).toFixed(1)}M`;
-			return `${Math.round(n / 1000000)}M`;
-		};
+		const fmt = formatTokenCount;
 
 		// ---- pi-cc-status 风格：上下文条形图 ----
 		const BAR_WIDTH = 10;
@@ -359,42 +424,31 @@ const createCustomFooterFactory =
 				footerData.getExtensionStatuses().entries() as Iterable<[string, string]>,
 			);
 			const pluginTexts = pluginTextsForRender(localUsageChip);
+			const mcpChip = ownMcpChip();
+			if (mcpChip) pluginTexts.set(MCP_STATUS_KEY, mcpChip);
 			const layout = resolveFooterChipLayout(layoutFromConfig(), [...pluginTexts.keys()]);
 			const dimPlugin = (text: string) => colorUsageChip(theme, text);
-			const line1Plugins = visibleFooterPluginTexts(
-				layout.footerLine1Keys,
-				layout.footerHiddenKeys,
-				pluginTexts,
-			).map(dimPlugin);
-			const line2Plugins = visibleFooterPluginTexts(
-				layout.footerLine2Keys,
-				layout.footerHiddenKeys,
-				pluginTexts,
-			).map(dimPlugin);
-			const line3Plugins = visibleFooterPluginTexts(
-				layout.footerLine3Keys,
-				layout.footerHiddenKeys,
-				pluginTexts,
-			).map(dimPlugin);
 
 			const pctLabel = percent === null || percent === undefined ? "?" : `${Math.floor(percent)}%`;
 			const cachePct = getCachePct();
 			const glyphs = footerGlyphs(config.footerNerdIcons);
 			const cacheLabel =
 				cachePct > 0 ? `${glyphs.cache ? `${glyphs.cache} ` : ""}${Math.floor(cachePct)}%` : "";
-			const costChip =
+			const rateLabel = config.footerTokenRate
+				? formatTokenRate(
+						displayTokenRate(config.footerTokenRateMode),
+						currentTtftMs(),
+						config.footerTokenRateMode,
+						config.footerTokenRateTtft,
+					)
+				: "";
+			const costLabel =
 				cost || usingSubscription
-					? theme.fg("dim", `$${cost.toFixed(2)}`) +
-						(usingSubscription ? theme.fg("warning", " sub") : "")
+					? formatFooterCost(cost, config.footerCurrency, config.footerCurrencyRate)
 					: "";
-			const line1 = joinChips([
-				theme.fg("accent", modelLabel),
-				model?.reasoning ? thinkingColor(thinkingLevelStr) : "",
-				barGauge(percent ?? 0) + theme.fg("dim", ` ${pctLabel}/${fmt(contextWindow)}`),
-				cacheLabel ? theme.fg("dim", cacheLabel) : "",
-				costChip,
-				...line1Plugins,
-			]);
+			const costChip = costLabel
+				? theme.fg("dim", costLabel) + (usingSubscription ? theme.fg("warning", " sub") : "")
+				: "";
 
 			const gitColor = theme.getThinkingBorderColor("medium");
 			let place = theme.fg("accent", cwdLabel);
@@ -403,26 +457,59 @@ const createCustomFooterFactory =
 				place += theme.fg("muted", " in ") + theme.fg("success", sessionName);
 			}
 			const branch = footerData.getGitBranch();
+			let gitChip = "";
 			if (branch) {
-				const stats =
-					gitStats && (gitStats.add || gitStats.del)
-						? theme.fg("dim", " (") +
-							theme.fg("success", `+${gitStats.add}`) +
-							" " +
-							theme.fg("error", `−${gitStats.del}`) +
-							theme.fg("dim", ")")
-						: "";
+				const s = gitStats;
+				let stats = "";
+				if (s && s.status)
+					stats = theme.fg("dim", " [") + colorGitStatus(theme, s.status) + theme.fg("dim", "]");
+				if (s && (s.add || s.del))
+					stats +=
+						theme.fg("dim", "(") +
+						theme.fg("success", `+${s.add}`) +
+						" " +
+						theme.fg("error", `−${s.del}`) +
+						theme.fg("dim", ")");
 				const gitLabel = glyphs.git ? `${glyphs.git} ${branch}` : branch;
-				place += theme.fg("muted", " on ") + gitColor(gitLabel) + stats;
+				gitChip = gitColor(gitLabel) + stats;
 			}
-			const line2 = joinChips([place, ...line2Plugins]);
-			const line3 = joinChips(line3Plugins);
 
-			return [
-				truncateToWidth(line1, width),
-				...(line2 ? [truncateToWidth(line2, width)] : []),
-				...(line3 ? [truncateToWidth(line3, width)] : []),
-			];
+			const builtinChips = new Map<string, string>([
+				[
+					FOOTER_MODEL_KEY,
+					modelChip(theme, modelLabel, model?.reasoning ? thinkingLevelStr : "", thinkingColor),
+				],
+				[
+					FOOTER_CONTEXT_KEY,
+					barGauge(percent ?? 0) + theme.fg("dim", ` ${pctLabel}/${fmt(contextWindow)}`),
+				],
+				[FOOTER_CACHE_KEY, cacheLabel ? theme.fg("dim", cacheLabel) : ""],
+				[FOOTER_RATE_KEY, rateLabel ? theme.fg("dim", rateLabel) : ""],
+				[FOOTER_COST_KEY, costChip],
+				[FOOTER_CWD_KEY, place],
+				[FOOTER_GIT_KEY, gitChip],
+			]);
+
+			const lineOf = (keys: readonly string[]) =>
+				joinChips(
+					keys
+						.filter((key) => !layout.footerHiddenKeys.includes(key))
+						.map((key) => {
+							if (isBuiltinFooterKey(key)) return builtinChips.get(key) ?? "";
+							const text = visibleFooterPluginTexts([key], [], pluginTexts)[0];
+							return text ? dimPlugin(text) : "";
+						}),
+				);
+			const line1 = lineOf(layout.footerLine1Keys);
+			const line2 = lineOf(layout.footerLine2Keys);
+			const line3 = lineOf(layout.footerLine3Keys);
+
+			// 对齐输入文本起始列：editorPaddingX + `❯ ` 的 2 列（随编辑器 render 实时更新）。
+			const indent = " ".repeat(inputTextIndent());
+			const fit = (line: string) =>
+				indent + truncateToWidth(line, Math.max(1, width - indent.length));
+
+			return [fit(line1), ...(line2 ? [fit(line2)] : []), ...(line3 ? [fit(line3)] : [])];
 		};
 
 		return {
@@ -432,15 +519,18 @@ const createCustomFooterFactory =
 			},
 			dispose(): void {
 				disposed = true;
+				gitRefresher.dispose();
 				usageAbort?.abort();
 				usageAbort = undefined;
 				clearInterval(gitRefreshTimer);
 				clearInterval(usageRefreshTimer);
+				clearInterval(mcpRefreshTimer);
 				unsubBranch();
 				if (currentTui === tui) {
 					currentTui = undefined;
 					refreshCurrentGitStats = undefined;
 					refreshCurrentUsage = undefined;
+					refreshCurrentMcpChip = undefined;
 				}
 			},
 		};
@@ -463,6 +553,7 @@ export function clearCustomFooter(ctx: ExtensionContext): void {
 }
 
 export default function (pi: ExtensionAPI) {
+	extensionApi = pi;
 	// 模型/思考级别变化时强制重渲染（自定义 footer 不会被内置 invalidate() 触达）
 	pi.on("model_select", () => {
 		currentTui?.requestRender();
@@ -470,7 +561,11 @@ export default function (pi: ExtensionAPI) {
 	});
 	pi.on("thinking_level_select", () => currentTui?.requestRender());
 	// 工具执行完成后立即刷新；定时器只负责兜底捕获外部文件变化。
-	pi.on("tool_execution_end", () => refreshCurrentGitStats?.());
+	pi.on("tool_execution_end", () => {
+		refreshCurrentGitStats?.();
+		// 懒连接的 MCP 服务器可能刚被调用过
+		refreshCurrentMcpChip?.();
+	});
 
 	// 启动 / /reload / 新建会话 时按配置恢复
 	pi.on("session_start", (_event, ctx) => {
