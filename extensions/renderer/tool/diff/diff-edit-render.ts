@@ -18,7 +18,7 @@ import {
 	renderUnified,
 	type DiffRenderContext,
 } from "./diff-layout.ts";
-import { renderDiffFrameLine, renderHeaderRows, renderSingleDiffRow } from "./diff-header.ts";
+import { renderHeaderRows, renderSingleDiffRow } from "./diff-header.ts";
 import {
 	applyLineLimit,
 	clampDiffLineToWidth,
@@ -258,11 +258,7 @@ export function renderEditDiffResult(
 				unprocessedLogicalRows,
 				hovered,
 			);
-			const frame = renderDiffFrameLine(safeWidth, theme);
-			const renderedLines =
-				mode === "unified"
-					? [...headerRows.map((row) => row.text), frame, ...bodyWithLimit.lines, frame]
-					: [...headerRows.map((row) => row.text), ...bodyWithLimit.lines];
+			const renderedLines = [...headerRows.map((row) => row.text), ...bodyWithLimit.lines];
 
 			const clampedLines = clampDiffLinesToWidth(renderedLines, safeWidth);
 			return cache.set(

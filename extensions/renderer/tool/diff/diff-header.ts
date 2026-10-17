@@ -103,14 +103,6 @@ export function renderHeaderRows(
 	];
 }
 
-export function renderDiffFrameLine(width: number, theme: DiffTheme): string {
-	const frameWidth = Math.max(0, width);
-	if (frameWidth === 0) {
-		return "";
-	}
-	return stabilizeBackgroundResets(theme.fg("dim", "─".repeat(frameWidth)));
-}
-
 export function renderSingleDiffRow(
 	text: string,
 	color: string,
