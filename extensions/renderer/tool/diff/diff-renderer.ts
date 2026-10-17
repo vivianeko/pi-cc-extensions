@@ -7,7 +7,7 @@
  *   - diff-palette.ts      : theme/color/SGR (row backgrounds, inline emphasis)
  *   - diff-highlight.ts    : syntax highlighting (sync + shiki)
  *   - diff-layout.ts       : unified / split / compact layout
- *   - diff-header.ts       : file/hunk headers + stat/summary/frame lines
+ *   - diff-header.ts       : file/hunk headers + stat/summary lines
  *   - diff-limits.ts       : collapse/expand limits + width clamping
  *   - diff-component.ts    : shared component cache / live-config plumbing
  *   - diff-edit-render.ts  : edit diff result rendering + stats

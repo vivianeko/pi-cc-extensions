@@ -218,6 +218,36 @@ test("pi omissions use the unified number gutter", () => {
 	);
 });
 
+test("unified edit and write diffs have no frame rules around the body", () => {
+	const unified = { ...DEFAULT_TOOL_DISPLAY_CONFIG, diffViewMode: "unified" as const };
+	const edit = renderEditDiffResult(
+		{ diff: "@@ -1 +1 @@\n-const x = 1\n+const x = 2" },
+		{ expanded: true, filePath: "sample.ts" },
+		unified,
+		theme,
+		"",
+	);
+	const write = renderWriteDiffResult(
+		"const x = 1;\nconst y = 2;",
+		{ expanded: true, filePath: "sample.ts", fileExistedBeforeWrite: false },
+		{ ...unified, writeDiffCollapsedLines: 10 },
+		theme,
+		"",
+	);
+
+	for (const component of [edit, write]) {
+		const rows = output(component, 80).map(stripVTControlCharacters);
+		assert.ok(
+			rows.some((row) => row.includes("const x")),
+			"diff body is rendered",
+		);
+		assert.ok(
+			rows.every((row) => !/^─+$/.test(row)),
+			"no full-width frame rule rows",
+		);
+	}
+});
+
 test("pi intermediate omissions retain split number gutters", () => {
 	const before = Array.from({ length: 40 }, (_, index) => `line-${index + 1}`);
 	const after = before.map((line, index) =>
