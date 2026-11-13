@@ -4,6 +4,7 @@
  */
 import { Text, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { config, getToolDisplayConfig, type CompactStyleMode } from "../../config/config.ts";
+import { withToolColors } from "./tool-colors.ts";
 import { expandedLineLimit } from "../transcript-scope.ts";
 import { isToolCallHovered } from "../mouse/hover.ts";
 import {
@@ -362,6 +363,7 @@ export function createCcstyleTool(
 			if (config.mode === "off") {
 				return renderDefault(originalTool, "renderCall", [args, theme, context], String(toolName));
 			}
+			theme = withToolColors(theme);
 
 			// shell 的耗时从执行开始算；restore 出来的行没有 executionStarted，不参与。
 			if (
@@ -384,7 +386,7 @@ export function createCcstyleTool(
 			if (animating) scheduleAnimation(context, { light: true });
 			const settledRawIcon = isPending ? "" : settledIcon(toolName, visualState);
 			const settledIconStyled =
-				visualState === "success"
+				visualState === "success" && config.toolColorTheme !== "cc"
 					? `${BRIGHT_GREEN}${settledRawIcon}${ANSI_FG_RESET}`
 					: theme.fg(toolIconColor(context), settledRawIcon);
 			// 逐帧 spinner：帧在 render() 内取，动画定时器只需 requestRender，
@@ -475,6 +477,7 @@ export function createCcstyleTool(
 					textFromResult(result),
 				);
 			}
+			theme = withToolColors(theme);
 
 			const expanded = isToolExpanded(options, context);
 			const isError = Boolean(options?.isError || context?.isError);

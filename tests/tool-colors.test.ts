@@ -1,0 +1,207 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test, { after } from "node:test";
+import { initTheme, ToolExecutionComponent } from "@earendil-works/pi-coding-agent";
+import { Container, foregroundAnsi, parseColor } from "@earendil-works/pi-tui";
+
+const previousDir = process.env.PI_CODING_AGENT_DIR;
+const dir = mkdtempSync(join(tmpdir(), "ccstyle-tool-colors-"));
+process.env.PI_CODING_AGENT_DIR = dir;
+after(() => {
+	if (previousDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+	else process.env.PI_CODING_AGENT_DIR = previousDir;
+	rmSync(dir, { recursive: true, force: true });
+});
+
+const { config, normalizeConfig, formatConfigStatus } = await import(
+	"../extensions/config/config.ts"
+);
+const { createCcstyleTool } = await import("../extensions/renderer/tool/ccstyle-tool.ts");
+const { WriteExecutionMetadataStore } = await import("../extensions/renderer/tool/diff/index.ts");
+const { showCcstylePanel } = await import("../extensions/config/panel.ts");
+const { installToolGrouping } = await import("../extensions/renderer/tool/grouping.ts");
+const { withToolColors } = await import("../extensions/renderer/tool/tool-colors.ts");
+const { theme, setTerminalColors } = await import(
+	new URL(
+		"./modes/interactive/theme/theme.js",
+		import.meta.resolve("@earendil-works/pi-coding-agent"),
+	).href
+);
+
+function expectedAnsi(appearance: string, color: "green" | "red"): string {
+	const json = JSON.parse(
+		readFileSync(new URL(`../themes/cc-${appearance}.json`, import.meta.url), "utf8"),
+	);
+	return foregroundAnsi(parseColor(json.vars[color]), "truecolor");
+}
+
+function renderTool(name: string, isError = false): string {
+	const metadata = new WriteExecutionMetadataStore();
+	const tool = createCcstyleTool({ name }, metadata, name);
+	const args =
+		name === "write" ? { path: "sample.ts", content: "const x = 2;" } : { path: "sample.ts" };
+	const context = { toolCallId: `color-${name}-${isError}`, state: {}, args, expanded: true };
+	const result = {
+		content: [{ type: "text", text: "Finished" }],
+		details: { diff: "@@ -1 +1 @@\n-const x = 1;\n+const x = 2;" },
+	};
+	if (name === "write")
+		metadata.set(context.toolCallId, {
+			fileExistedBeforeWrite: true,
+			previousContent: "const x = 1;",
+		});
+	const body = tool.renderResult(result, { expanded: true, isError }, theme, context);
+	const title = tool.renderCall(args, theme, context);
+	return (
+		name === "edit" || name === "write"
+			? body.render(100)
+			: [...title.render(100), ...body.render(100)]
+	).join("\n");
+}
+
+test("tool color configuration is opt-in, validated, and visible in status", () => {
+	assert.equal(normalizeConfig({}).toolColorTheme, "theme");
+	assert.equal(normalizeConfig({ toolColorTheme: "cc" }).toolColorTheme, "cc");
+	assert.equal(normalizeConfig({ toolColorTheme: "unknown" }).toolColorTheme, "theme");
+	assert.match(formatConfigStatus(normalizeConfig({ toolColorTheme: "cc" })), /toolColors=cc/);
+});
+
+test("CC colors follow live theme appearance for tool statuses and edit/write diffs", () => {
+	const original = { ...config };
+	Object.assign(config, {
+		mode: "on",
+		toolColorTheme: "cc",
+		diffViewMode: "unified",
+		writeDiffCollapsedLines: 10,
+	});
+	try {
+		for (const appearance of ["dark", "light", "dark"]) {
+			const light = appearance === "light";
+			setTerminalColors({
+				background: { r: light ? 255 : 16, g: light ? 255 : 16, b: light ? 255 : 16 },
+				foreground: { r: light ? 24 : 224, g: light ? 24 : 224, b: light ? 24 : 224 },
+			});
+			initTheme("system");
+			assert.equal(theme.appearance, appearance);
+			const originalColors = { ...theme.colors };
+			const green = expectedAnsi(appearance, "green");
+			const red = expectedAnsi(appearance, "red");
+			assert.ok(renderTool("bash").includes(`${green}✓`), `${appearance} success icon`);
+			assert.ok(renderTool("bash", true).includes(`${red}✗`), `${appearance} error icon`);
+			for (const name of ["edit", "write"]) {
+				const output = renderTool(name);
+				assert.ok(output.includes(green), `${appearance} ${name} additions`);
+				assert.ok(output.includes(red), `${appearance} ${name} deletions`);
+				assert.match(output, /const/);
+			}
+			const view = withToolColors(theme);
+			assert.equal(view.getFgAnsi("toolDiffAdded"), green);
+			assert.equal(view.getFgAnsi("toolDiffRemoved"), red);
+			assert.equal(view.fg("text", "text"), theme.fg("text", "text"));
+			for (const slot of [
+				"toolPendingBg",
+				"toolSuccessBg",
+				"toolErrorBg",
+				"userMessageBg",
+			] as const) {
+				assert.equal(view.bg(slot, "background"), theme.bg(slot, "background"));
+			}
+			assert.deepEqual(theme.colors, originalColors, "the underlying theme is never modified");
+		}
+	} finally {
+		Object.assign(config, original);
+	}
+});
+
+test("theme colors and off mode retain the original tool rendering", () => {
+	const original = { ...config };
+	initTheme("dark");
+	try {
+		Object.assign(config, { mode: "on", toolColorTheme: "theme" });
+		assert.equal(withToolColors(theme), theme);
+		assert.ok(renderTool("bash").includes("\x1b[38;2;80;220;100m✓"));
+		config.mode = "off";
+		const originalTool = {
+			renderCall: (_args: any, current: any) => ({
+				render: () => [current.fg("success", "native")],
+			}),
+		};
+		const tool = createCcstyleTool(originalTool, new WriteExecutionMetadataStore(), "bash");
+		Object.assign(config, { toolColorTheme: "cc" });
+		assert.deepEqual(tool.renderCall({}, theme, {}).render(100), [theme.fg("success", "native")]);
+	} finally {
+		Object.assign(config, original);
+	}
+});
+
+test("grouped tool success and failure indicators use CC colors", () => {
+	const original = { ...config };
+	Object.assign(config, { mode: "on", toolColorTheme: "cc" });
+	initTheme("dark");
+	const hooks = installToolGrouping(() => true);
+	hooks.setTheme(theme);
+	try {
+		const parent = new Container();
+		for (const [id, isError] of [
+			["ok", false],
+			["failed", true],
+		] as const) {
+			const tool = new ToolExecutionComponent(
+				"bash",
+				id,
+				{ command: "test" },
+				{},
+				undefined,
+				{ theme, requestRender() {} } as any,
+				process.cwd(),
+			);
+			tool.markExecutionStarted();
+			tool.updateResult({ content: [], isError });
+			parent.addChild(tool);
+		}
+		const output = parent.render(100).join("\n");
+		assert.ok(output.includes(`${expectedAnsi("dark", "green")}✓`));
+		assert.ok(output.includes(`${expectedAnsi("dark", "red")}✗`));
+	} finally {
+		hooks.shutdown();
+		Object.assign(config, original);
+	}
+});
+
+test("Style panel persists Tool colors without switching the base theme", async () => {
+	const original = { ...config };
+	initTheme("system");
+	Object.assign(config, { toolColorTheme: "theme" });
+	let panel!: { handleInput(data: string): void; render(width: number): string[] };
+	const ctx = {
+		mode: "tui",
+		hasUI: true,
+		ui: {
+			notify() {},
+			custom(build: Function) {
+				return new Promise<void>((resolve) => {
+					panel = build({ requestRender() {} }, theme, {}, resolve);
+				});
+			},
+		},
+	};
+	const closed = showCcstylePanel(ctx, { applyStyleMode() {}, refreshCurrentTranscript() {} });
+	try {
+		assert.match(panel.render(120).join("\n"), /Tool colors/);
+		panel.handleInput("\x1b[B");
+		panel.handleInput("\x1b[B");
+		panel.handleInput(" ");
+		assert.equal(config.toolColorTheme, "cc");
+		assert.equal(
+			JSON.parse(readFileSync(join(dir, "pi-cc-extensions.json"), "utf8")).toolColorTheme,
+			"cc",
+		);
+		assert.equal(theme.name, "system");
+	} finally {
+		panel.handleInput("\x1b");
+		await closed;
+		Object.assign(config, original);
+	}
+});

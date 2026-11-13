@@ -47,6 +47,7 @@ pi install git:github.com/minuque/pi-cc-extensions
 {
   // style
   "mode": "on",                            // on / compact / off
+  "toolColorTheme": "theme",                // theme / cc; CC Light/Dark diff and tool status colors, keeping other theme colors
   "excludeRenderers": [],                  // 走原生渲染的工具名，匹配忽略大小写；Agent 始终保留专用渲染器
 
   // features

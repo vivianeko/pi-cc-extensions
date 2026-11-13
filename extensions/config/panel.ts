@@ -508,6 +508,14 @@ export async function showCcstylePanel(
 			submenu: (_current: string, closeSubmenu: (selected?: string) => void) =>
 				buildNumberInputSubmenu(theme, toolLabelClipSetting, closeSubmenu),
 		};
+		const toolColorSetting = {
+			id: "toolColorTheme",
+			label: "Tool colors",
+			description:
+				"Theme colors, or CC Light/Dark red and green for diffs and tool statuses. Other colors stay unchanged.",
+			currentValue: config.toolColorTheme,
+			values: ["theme", "cc"],
+		};
 		const diffViewSetting = {
 			id: "diffViewMode",
 			label: "Diff layout",
@@ -994,6 +1002,10 @@ export async function showCcstylePanel(
 					excludeSetting.currentValue = formatExcludeRenderers(config.excludeRenderers);
 					excludeSetting.description = excludeRenderersDescription(config.excludeRenderers);
 					return;
+				case "toolColorTheme":
+					updateConfig({ toolColorTheme: value as Config["toolColorTheme"] });
+					toolColorSetting.currentValue = config.toolColorTheme;
+					break;
 				case "diffViewMode":
 					updateConfig({ diffViewMode: value as DiffViewMode });
 					diffViewSetting.description = diffViewModeDescription(config.diffViewMode);
@@ -1126,7 +1138,7 @@ export async function showCcstylePanel(
 			{
 				id: "style",
 				label: "Style",
-				items: [modeSetting, excludeSetting],
+				items: [modeSetting, excludeSetting, toolColorSetting],
 			},
 			{
 				id: "feature",

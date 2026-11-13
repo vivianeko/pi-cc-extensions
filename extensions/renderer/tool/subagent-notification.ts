@@ -11,6 +11,7 @@ import {
 	type Component,
 } from "@earendil-works/pi-tui";
 import { config } from "../../config/config.ts";
+import { withToolColors } from "./tool-colors.ts";
 import { formatTokenCountWithUnit } from "../../utils/format.ts";
 import { walkComponentTree } from "../../utils/component-tree.ts";
 import {
@@ -401,7 +402,12 @@ export function isSubagentNotificationView(value: unknown): boolean {
 
 /** `subagent-notification` 的消息渲染器：单独出现时的结束行。 */
 export const renderSubagentNotification: MessageRenderer = (message, options, theme) =>
-	new FinishedSubagentView(message, theme, Math.max(0, options.outputPad), options.expanded);
+	new FinishedSubagentView(
+		message,
+		withToolColors(theme),
+		Math.max(0, options.outputPad),
+		options.expanded,
+	);
 
 /** 挂在 transcript 上的 subagent 通知（Pi 的 CustomMessageComponent）。 */
 export function isSubagentNotificationComponent(value: unknown): boolean {
@@ -505,7 +511,7 @@ export function refreshSubagentNotifications(root: unknown): void {
 }
 
 function themeFg(theme: any): Fg {
-	return (color, value) => theme?.fg?.(color, value) ?? value;
+	return (color, value) => withToolColors(theme)?.fg?.(color, value) ?? value;
 }
 
 type ExpandedRowsCache = { width: number; theme: unknown; rows: string[] };

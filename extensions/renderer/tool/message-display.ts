@@ -6,6 +6,7 @@ import {
 import { Markdown, Spacer, Text } from "@earendil-works/pi-tui";
 import { MESSAGE_DISPLAY_PATCH, patchRegistry } from "../../utils/patch-keys.ts";
 import { config } from "../../config/config.ts";
+import { withToolColors } from "./tool-colors.ts";
 import { TOOL_CARD_BG_SLOT } from "./tool-state.ts";
 import { showMoreHintText } from "./names.ts";
 import { walkComponentTree } from "../../utils/component-tree.ts";
@@ -32,7 +33,7 @@ export function setMessageDisplayTheme(theme: any): void {
 
 /** 供工具展开面板背景等共享同一主题来源（ctx.ui.theme）。 */
 export function getMessageDisplayTheme(): any {
-	return displayTheme;
+	return withToolColors(displayTheme);
 }
 
 type DisplayKind = {
@@ -66,7 +67,7 @@ function ensureHintHover(component: any): void {
 }
 
 function renderCcstyle(component: any, kind: DisplayKind): void {
-	const theme = displayTheme;
+	const theme = getMessageDisplayTheme();
 	if (!theme) return; // 主题未就绪时保留原生渲染
 	if (component.bgFn) component.setBgFn?.(undefined); // 与工具调用一致，去掉灰底
 	if (component.paddingY !== 0) {
@@ -75,7 +76,8 @@ function renderCcstyle(component: any, kind: DisplayKind): void {
 	}
 	component.clear();
 	ensureHintHover(component);
-	const icon = `${BRIGHT_GREEN}✓${ANSI_FG_RESET}`; // 已完成消息，等同工具成功态
+	const icon =
+		config.toolColorTheme === "cc" ? theme.fg("success", "✓") : `${BRIGHT_GREEN}✓${ANSI_FG_RESET}`;
 	const title = theme.fg("toolTitle", kind.title(component));
 	if (!component.expanded) {
 		const hovered = component.hintHovered === true;

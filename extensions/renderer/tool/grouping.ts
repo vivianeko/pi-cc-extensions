@@ -7,6 +7,7 @@ import {
 	type Component,
 } from "@earendil-works/pi-tui";
 import { config } from "../../config/config.ts";
+import { withToolColors } from "./tool-colors.ts";
 import { TOOL_CARD_BG_SLOT, toolCardStatus } from "./tool-state.ts";
 import { TOOL_LOADING_INTERVAL_MS, toolLoadingIcon } from "../../utils/tool-loading-icon.ts";
 import {
@@ -127,7 +128,7 @@ export type ToolStatus = "pending" | "success" | "error";
 type Fg = (color: string, text: string) => string;
 
 function themeFg(theme: any): Fg {
-	return (color, text) => theme?.fg?.(color, text) ?? text;
+	return (color, text) => withToolColors(theme)?.fg?.(color, text) ?? text;
 }
 
 /**

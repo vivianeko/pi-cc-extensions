@@ -47,6 +47,7 @@ Renderer snapshots for `on` / `compact` modes: [default](./docs/tool-render-exam
 {
   // style
   "mode": "on",                            // on / compact / off
+  "toolColorTheme": "theme",                // theme / cc; CC Light/Dark diff and tool status colors, keeping other theme colors
   "excludeRenderers": [],                  // tools keeping the native renderer, matched case-insensitively; Agent always keeps its dedicated renderer
 
   // features
