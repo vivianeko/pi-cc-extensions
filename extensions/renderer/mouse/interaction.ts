@@ -12,7 +12,6 @@ import {
 	markCompactRoundToolExpanded,
 	setHoveredCompactAssistant,
 } from "../compact-mode.ts";
-import { isMessageDisplayComponent } from "../tool/message-display.ts";
 import { isLazyProxyTui } from "../../utils/fullscreen-detect.ts";
 import { setToolTuiFullscreen, isCollapseHintLine } from "../tool/names.ts";
 import {
@@ -43,15 +42,17 @@ import {
 	collapsedHintHitbox,
 	fullscreenContentWidth,
 	fullscreenLeafAt,
+	isMessageCard,
 	isScrollbarColumnAt,
 } from "./layout.ts";
 import {
 	fullscreenLazyTui,
 	hideScrollButton,
 	dockScrollButtonActive,
+	isFullscreenAtBottom,
 	restoreOfficialScrollToEnd,
+	restoreNativeScrollIndicatorText,
 	syncOfficialScrollToEnd,
-	isScrollBottomInput,
 	renderScrollButton,
 	resetScrollButtonState,
 	scheduleScrollButtonSync,
@@ -78,6 +79,7 @@ import {
 } from "./hover.ts";
 import {
 	handleStickyPromptClick,
+	stickyBarHit,
 	resetStickyPromptState,
 	updateStickyPromptHover,
 } from "./sticky-prompt.ts";
@@ -121,7 +123,7 @@ let sessionRenderTimer: ReturnType<typeof setTimeout> | null = null;
 let latestInteractionFrame: InteractionFrame = { regions: [] };
 
 /** Summary markers used by Pi and ccstyle; unlike the trailing hint, these survive truncation. */
-const COLLAPSED_TOOL_SUMMARY = /^\s*(?:↳|└|⎿|●|✓|✗|…)/;
+const COLLAPSED_TOOL_SUMMARY = /^\s*(?:↳|└|⎿|●|✓|✗|…|\.\.\.)/;
 
 function interactionRegionAt(packet: SgrMousePacket): InteractionRegion | null {
 	const matches = latestInteractionFrame.regions.filter(
@@ -346,28 +348,40 @@ function releaseFullscreenToolMouseMotion(tui?: any): void {
 const FULLSCREEN_VIEWPORT_PATCH = Symbol("ccstyle.fullscreen-viewport-patch");
 
 /**
- * diff 结果组件自带 remainder 行：声明存在时只有那一行是展开入口（正文里的同名字样不算）；
- * 未声明的组件继续用文本规则。
+ * 折叠卡上哪些行声明为展开入口。resultRendererComponent 自带 isCollapsedHintLine
+ * 的（diff/ask/codemode）按它声明的判，行号原样转发；不带的原生卡（grep/find/ls/
+ * read/bash/fallback）按原生展开提示的收尾特征判——pi 给结果区套整卡 MouseRegion，
+ * 正文行（含路径文本）也会被官方 click 展开，这里把入口收到提示那几行。
+ * localRow 是组件 render 内的行号（frame marker / 布局 localRow），供声明按行判。
  */
-function isCollapsedHintRow(component: any, finalLine: string): boolean {
+function isCollapsedHintRow(component: any, finalLine: string, localRow?: number): boolean {
 	const result = component?.resultRendererComponent;
-	return typeof result?.isCollapsedHintLine === "function"
-		? result.isCollapsedHintLine(finalLine)
-		: true;
+	if (typeof result?.isCollapsedHintLine === "function") {
+		return result.isCollapsedHintLine(finalLine, localRow);
+	}
+	return isNativeExpandHintLine(finalLine);
+}
+
+/** 原生折叠卡展开提示的收尾特征：`(... N more lines, ctrl+o to expand)` 或行尾的 `to show more`。 */
+function isNativeExpandHintLine(line: string): boolean {
+	return /(\([^()]*\/(?: click| to expand)\)|(?:[\w/+]+\s+)?to (?:expand|show more)\)?)\s*$/.test(
+		stripTerminalSequencesPreservingLayout(line),
+	);
 }
 
 /**
  * pi 0.87 给工具结果区套了 MouseRegion：整卡左键 click 都会 setExpanded。
- * 命中该区域时官方会跳过文本选区，所以可以安全吞掉；单行摘要卡没有声明
- * remainder 行，继续走官方整行行为。
+ * 声明了展开入口的组件（diff remainder 等）与原生卡（提示在预览末行）只放行入口
+ * 行，其余位置直接吞掉 click，避免官方把正文当展开入口；无提示的单行摘要卡保持
+ * 官方整行行为。
  */
 function blocksOfficialCardToggle(component: any, event: any): boolean {
 	if (event?.type !== "click" || event.button !== "left" || component?.expanded) return false;
-	const result = component?.resultRendererComponent;
-	if (typeof result?.isCollapsedHintLine !== "function") return false;
 	const lines = component.render?.(Math.max(1, Math.floor(Number(event.width) || 0)));
-	const line = Array.isArray(lines) ? lines[event.y] : undefined;
-	return typeof line === "string" && !result.isCollapsedHintLine(line);
+	const row = event.y;
+	const line = Array.isArray(lines) ? lines[row] : undefined;
+	if (typeof line !== "string") return false;
+	return !isCollapsedHintRow(component, line, row);
 }
 
 /**
@@ -409,7 +423,7 @@ function handleFullscreenToolClick(tui: any, packet: SgrMousePacket): boolean {
 	const isGroup = component instanceof ToolGroupComponent;
 	const isAssistant = isCompactAssistantComponent(component);
 	const isThinking = component instanceof ThinkingPreviewBlock;
-	const isMessage = isMessageDisplayComponent(component);
+	const isMessage = isMessageCard(component);
 	if (!isTool && !isGroup && !isAssistant && !isThinking && !isMessage) return false;
 	if (!component.expanded) {
 		// collapsed 仅按钮文本可展开，不能把同一行正文/留白变成点击区。
@@ -418,7 +432,7 @@ function handleFullscreenToolClick(tui: any, packet: SgrMousePacket): boolean {
 		const onHint = Boolean(
 			hint &&
 				(isThinking || (packet.col >= hint.startCol && packet.col <= hint.endCol)) &&
-				isCollapsedHintRow(component, line),
+				isCollapsedHintRow(component, line, hit.localRow),
 		);
 		if (!onHint) {
 			// 面板内非提示区（工具卡标题/摘要行、thinking 预览正文）：单击收起整块面板。
@@ -444,9 +458,9 @@ function handleFullscreenToolClick(tui: any, packet: SgrMousePacket): boolean {
 			// compact 摘要行自己记展开前的视口（收起时还原跟随），所以它先展开再停跟随：
 			// 顺序反了快照会记下「未跟随」，收起时就交不回官方 follow。
 			component.setExpanded(true);
-			keepViewportOnExpand(tui);
+			keepViewportOnExpand(tui, hit);
 		} else {
-			keepViewportOnExpand(tui);
+			keepViewportOnExpand(tui, hit);
 			component.setExpanded(true);
 		}
 		clearPendingCollapsePress();
@@ -496,13 +510,40 @@ function isSameExpandedRound(other: any, owner: any): boolean {
 }
 
 /**
- * 原地展开时停在当前滚动位置：transcript 跟随底部时，内容变高会把视口拖到底，
- * 点击的行和它上方的外层面板被顶出屏幕。展开前关掉跟随，点击行留在原位。
- * compact 摘要行同样适用：它的展开入口在 setExpanded 之后调用本函数（见调用点）。
+ * 点击行在滚动视口里的位置：视口内行号与视口高度。布局树读不到时返回 null。
+ * leaf 不带 scrollView，视口是最近的带 scrollView 的祖先 box。
  */
-function keepViewportOnExpand(tui: any): void {
+function clickedRowInViewport(
+	hit: { box: any; localRow: number } | null | undefined,
+): { y: number; height: number } | null {
+	if (!hit?.box) return null;
+	let scrollBox: any = null;
+	for (let current = hit.box; current; current = current.parent) {
+		if (current.scrollView) {
+			scrollBox = current;
+			break;
+		}
+	}
+	const rect = scrollBox?.rect;
+	const height = Number(rect?.height);
+	const rowY = Number(hit.box.rect?.y);
+	if (!rect || !(height > 0) || !Number.isFinite(rowY)) return null;
+	return { y: rowY + hit.localRow - Number(rect.y), height };
+}
+
+/**
+ * 原地展开时视口怎么走。transcript 跟随底部时，内容变高会把视口拖到底，
+ * 点击的行和它上方的外层面板被顶出屏幕：展开前关掉跟随，点击行留在原位。
+ * compact 摘要行同样适用：它的展开入口在 setExpanded 之后调用本函数（见调用点）。
+ *
+ * 例外是点击行已经落在视口下半屏：它下面没有足够空间，冻结只会把展开出来的
+ * 内容全推到屏幕外（贴着底部输入框时最常见）。这种位置保持跟随，让新内容顶上来。
+ */
+function keepViewportOnExpand(tui: any, hit?: { box: any; localRow: number } | null): void {
 	const view = tui.getPrimaryScrollView?.();
 	if (typeof view?.scrollTo !== "function" || typeof view.scrollTop !== "number") return;
+	const spot = clickedRowInViewport(hit);
+	if (spot && isFullscreenAtBottom(tui) && spot.y >= spot.height / 2) return;
 	view.scrollTo(view.scrollTop, { disableFollow: true });
 	// 已脱离底部跟随：dock 模式亮出回到底部按钮，新输出到来时仍有入口。
 	if (view.isFollowingEnd === false && dockScrollButtonActive()) setScrollButtonVisible(true);
@@ -572,7 +613,7 @@ function handleFullscreenToolHover(tui: any, packet: SgrMousePacket): void {
 			} else if (isCompactAssistantComponent(component)) {
 				// compact 摘要行：折叠时仅提示文字高亮，展开卡整体高亮。
 				if (component.expanded || overHint) target = { kind: "assistant", component };
-			} else if (isMessageDisplayComponent(component)) {
+			} else if (isMessageCard(component)) {
 				if (overHint) target = { kind: "message", component };
 			}
 		}
@@ -613,6 +654,18 @@ function packetInsideOverlay(tui: any, packet: SgrMousePacket): boolean {
 	return false;
 }
 
+/** 原生指示器优先于工具卡；覆盖它的粘性行仍保留原有点击优先级。 */
+function packetOnNativeIndicator(tui: any, packet: SgrMousePacket): boolean {
+	const rect = tui.scrollToEndIndicatorRect;
+	return Boolean(
+		rect &&
+			packet.row - 1 === rect.row &&
+			packet.col - 1 >= rect.column &&
+			packet.col - 1 < rect.column + rect.width &&
+			!stickyBarHit(tui, packet),
+	);
+}
+
 /**
  * 实例级包装 TuiAltScreen.handleViewportInput（惰性 Proxy 安全）：
  * 原型方法取 original（绕开 proxy 函数包装），实例 own property 装 wrapper
@@ -636,6 +689,13 @@ function patchFullscreenViewportInput(tui: any): void {
 			// dispatchMouseToOverlay → overlay.handleMouse；overlay 外的包仍
 			// 走扩展收起/展开/hover。两条路径各管各的。
 			if (packets) {
+				const nativePacket = packets.find((packet) => packetOnNativeIndicator(tui, packet));
+				if (nativePacket) {
+					clearPendingCollapsePress();
+					applyFullscreenHover(tui, null);
+					updateStickyPromptHover(tui, nativePacket);
+					return Reflect.apply(original, this, [data]);
+				}
 				// 布局还没出来或仍是上一帧：不要把点击收成工具展开。返回 undefined
 				// 让焦点 overlay 的 handleInput 拿到原始 SGR；官方链也靠这份布局，调它会消费且打到 transcript。
 				if (tui.hasOverlay?.() && !overlayLayoutsCurrent(tui)) return undefined;
@@ -738,7 +798,7 @@ function buildInteractionFrame(
 				if (
 					box &&
 					COLLAPSED_TOOL_SUMMARY.test(stripTerminalSequences(line)) &&
-					isCollapsedHintRow(component, line)
+					isCollapsedHintRow(component, line, placement.componentRow)
 				) {
 					regions.push({ kind: "collapsed-hint", row: finalRow, ...box, component });
 				}
@@ -985,13 +1045,9 @@ function handleToolMouseInput(data: string): { consume: true } | undefined {
 	if (!getToolMouseTui()) return undefined;
 	// 惰性 Proxy fullscreen：鼠标由 handleViewportInput 包装消费（官方链之前），
 	// 此处只处理键盘（鼠标事件在官方 listener 已被 consume，到不了这里）。
+	// 回底键归 Pi viewport（tui.altScreen.bottom，overlay 聚焦时让给 overlay），不在此重复处理。
 	if (fullscreenLazyTui(getToolMouseTui())) {
 		scheduleScrollButtonSync(getToolMouseTui(), data);
-		if (isScrollBottomInput(data)) {
-			getToolMouseTui().scrollToBottom?.();
-			hideScrollButton(getToolMouseTui());
-			return { consume: true };
-		}
 		return undefined;
 	}
 	updateScrollButtonFromInput(getToolMouseTui(), data);
@@ -1080,6 +1136,7 @@ export function resetToolHoverState(): void {
 	setScrollButtonVisible(false);
 	setScrollButtonHovered(false);
 	resetStickyPromptState();
+	restoreNativeScrollIndicatorText();
 	restoreOfficialScrollToEnd(getToolMouseTui());
 	releaseFullscreenToolMouseMotion(getToolMouseTui());
 }
@@ -1172,6 +1229,7 @@ export function installToolMouseInteraction(
 					return renderScrollButton(width, theme);
 				},
 				invalidate() {},
+				dispose: restoreNativeScrollIndicatorText,
 			});
 			return getScrollButtonWidget();
 		}

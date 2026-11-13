@@ -6,6 +6,7 @@ import test from "node:test";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import {
 	AssistantMessageComponent,
+	CustomMessageComponent,
 	ToolExecutionComponent,
 	UserMessageComponent,
 	createBashToolDefinition,
@@ -15,7 +16,13 @@ import {
 	createWriteToolDefinition,
 	initTheme,
 } from "@earendil-works/pi-coding-agent";
-import { Container, visibleWidth } from "@earendil-works/pi-tui";
+import {
+	Container,
+	resetCapabilitiesCache,
+	setCapabilities,
+	setCellDimensions,
+	visibleWidth,
+} from "@earendil-works/pi-tui";
 
 import { config, formatConfigStatus, normalizeConfig } from "../extensions/config/config.ts";
 import { installCompactThinking } from "../extensions/feature/compact-thinking.ts";
@@ -27,6 +34,7 @@ import {
 	markCompactRoundToolExpanded,
 	refreshCompactModeComponents,
 	setHoveredCompactAssistant,
+	stripSlotHint,
 	styleCompactThinkingText,
 } from "../extensions/renderer/compact-mode.ts";
 import { componentAtLocalRow } from "../extensions/renderer/mouse/layout.ts";
@@ -40,7 +48,16 @@ import {
 } from "../extensions/renderer/tool/message-display.ts";
 import { WriteExecutionMetadataStore } from "../extensions/renderer/tool/diff/write-execution.ts";
 import { invalidateIoView, isExpandedToolIoView } from "../extensions/renderer/tool/tool-io.ts";
-import { renderToolSummary, toolCallSummary } from "../extensions/renderer/tool/names.ts";
+import {
+	renderToolSummary,
+	setToolTuiFullscreen,
+	toolCallSummary,
+} from "../extensions/renderer/tool/names.ts";
+import {
+	clearLiveToolCalls,
+	noteStreamingToolCalls,
+} from "../extensions/renderer/tool/tool-state.ts";
+import { solidPngBase64 } from "./helpers/png.ts";
 
 initTheme("dark");
 
@@ -116,10 +133,13 @@ function extensionRuntime() {
 }
 
 /** 安装 compact 补丁并把全局 mode 设为 compact；restore 恢复原模式并卸载。 */
-function installHooks() {
+function installHooks(options: { isIdle?: () => boolean } = {}) {
 	const previousMode = config.mode;
 	config.mode = "compact";
-	const hooks = installCompactMode({ writeMetadata: new WriteExecutionMetadataStore() });
+	const hooks = installCompactMode({
+		writeMetadata: new WriteExecutionMetadataStore(),
+		isIdle: options.isIdle,
+	});
 	return {
 		hooks,
 		restore() {
@@ -531,7 +551,7 @@ test("consecutive tool-call messages accumulate into one round until the next vi
 			cardLines.every((line: string) => line === "" || visibleWidth(line) === 80),
 			"expanded round is wrapped by one width-safe tool card",
 		);
-		// 回合里的工具都已成功：整张展开卡用成功底色。
+		// 回合里的工具都已成功：整张展开卡用成功底色（与 default 分组卡同口径）。
 		assert.deepEqual([...new Set(backgroundSlots)], ["toolSuccessBg"]);
 		setMessageDisplayTheme(previousTheme);
 		assert.deepEqual(renderText(bash), [], "round tools render only inside the summary card");
@@ -557,6 +577,11 @@ test("consecutive tool-call messages accumulate into one round until the next vi
 		assert.match(renderText(assistant1).join("\n"), /^Running\.\.\. · 5s, bash×2/);
 
 		activeTimestamp = undefined;
+		// 消息里其余 toolCall 的组件后到：空窗合上后，正文边界才能把回合收成 Ran for。
+		tool("fffind", "f1", { pattern: "x" });
+		tool("read", "r1", { path: "a.ts" });
+		tool("read", "r2", { path: "a.ts" });
+		tool("bash", "b2", { command: "two" });
 		final.updateContent(finalMessage);
 		assert.match(renderText(assistant1).join("\n"), /^Ran for 5s, bash×2/);
 		assert.match(renderText(final).join("\n"), /final answer/);
@@ -666,6 +691,7 @@ test("expanded running round keeps thinking and tools in transcript order", () =
 	installCompactThinking(pi, {
 		useSummaryTitlesAsThinkingTitle: false,
 		previewLines: 3,
+		completedPreviewLines: null,
 		animationIntervalMs: 30,
 	});
 	emit("session_start", {}, ctx);
@@ -734,6 +760,7 @@ test("compact 整回合展开卡内工具可单击二次展开", () => {
 	installCompactThinking(pi, {
 		useSummaryTitlesAsThinkingTitle: false,
 		previewLines: 3,
+		completedPreviewLines: null,
 		animationIntervalMs: 30,
 	});
 	emit("session_start", {}, ctx);
@@ -818,6 +845,7 @@ test("compact 面板收起时，卡内被点开的工具一起收回", async () 
 	installCompactThinking(pi, {
 		useSummaryTitlesAsThinkingTitle: false,
 		previewLines: 3,
+		completedPreviewLines: null,
 		animationIntervalMs: 30,
 	});
 	emit("session_start", {}, ctx);
@@ -884,6 +912,7 @@ test("compact live: one thinking preview, one tool slot, folds after the settle 
 	installCompactThinking(pi, {
 		useSummaryTitlesAsThinkingTitle: false,
 		previewLines: 3,
+		completedPreviewLines: null,
 		animationIntervalMs: 30,
 	});
 	emit("session_start", {}, ctx);
@@ -1026,6 +1055,7 @@ test("compact live: a superseding round folds the previous one immediately", () 
 	installCompactThinking(pi, {
 		useSummaryTitlesAsThinkingTitle: false,
 		previewLines: 3,
+		completedPreviewLines: null,
 		animationIntervalMs: 30,
 	});
 	emit("session_start", {}, ctx);
@@ -1078,8 +1108,9 @@ test("compact live: a superseding round folds the previous one immediately", () 
 			/^Running\.\.\..*bash×1.*grep×1/,
 			`并入同一回合后摘要累计: ${mergedA}`,
 		);
-		// roundB 并入 roundA 后不是 anchor：updateContent 走成员分支，自身渲染为空。
-		assert.deepEqual(renderText(roundB), [], "并入回合的成员不再独立渲染");
+		// roundB 并入 roundA 后不是 anchor：text 仍在自己组件上渲染，
+		// thinking/工具计进 roundA 摘要，成员不再被整体清空。
+		assert.deepEqual(renderText(roundB), ["second-round"], "并入成员的 text 留在自己组件上");
 	} finally {
 		hooks.shutdown();
 		config.mode = previousMode;
@@ -1234,10 +1265,10 @@ test("compact 尾行：只有 edit/write 的回合不挂摘要行", async () => 
 		chat.addChild(editB);
 		anchor.updateContent(message);
 
-		// 运行中摘要行仍在：它承载 Running... 状态。
+		// 外层独段不建回合：edit/write 行自己的 pending icon 表示进行中，不另挂摘要行。
 		assert.ok(
-			chat.children.some((child: any) => /Running\.\.\./.test(renderText(child).join("\n"))),
-			"运行中应挂摘要行",
+			!chat.children.some((child: any) => /Running\.\.\./.test(renderText(child).join("\n"))),
+			"外层独段不挂摘要行",
 		);
 
 		// steering / 下一条消息把回合收尾：没有普通工具也没有思考，摘要行撤掉。
@@ -1261,7 +1292,7 @@ test("compact 尾行：只有 edit/write 的回合不挂摘要行", async () => 
 });
 
 test("compact resume：重放已结束的回合直接落成 Ran for，不停留在 Running", () => {
-	const { hooks, restore } = installHooks();
+	const { hooks, restore } = installHooks({ isIdle: () => true });
 	const chat = new Container() as any;
 	setToolMouseTui({ children: [chat] });
 	try {
@@ -1282,8 +1313,8 @@ test("compact resume：重放已结束的回合直接落成 Ran for，不停留�
 		anchor.updateContent(message);
 		// 回放进行中不收尾：还有后续消息要并进同一回合。
 		assert.match(renderText(chat).join("\n"), /Running\.\.\..*bash×1/);
-		// 回放结束（session_start 延迟一拍）才收尾最后一条。
-		hooks.settleReplayedRound();
+		// 回放结束（session_start 延迟一拍）：会话已空闲，末尾回合当场收尾。
+		hooks.settleIdleRound();
 		const rendered = renderText(chat).join("\n");
 		assert.doesNotMatch(rendered, /Running\.\.\./, `重放不该停在进行中: ${rendered}`);
 		assert.match(rendered, /Ran for .+bash×1/, `重放应直接落成已结束: ${rendered}`);
@@ -1309,7 +1340,7 @@ test("compact resume：重放已结束的回合直接落成 Ran for，不停留�
 });
 
 test("compact：同一 turn 内 text+toolCall 消息不拆回合，用户消息才切断", () => {
-	const { hooks, restore } = installHooks();
+	const { hooks, restore } = installHooks({ isIdle: () => true });
 	const chat = new Container() as any;
 	setToolMouseTui({ children: [chat] });
 	try {
@@ -1340,7 +1371,7 @@ test("compact：同一 turn 内 text+toolCall 消息不拆回合，用户消息�
 		chat.addChild(tool("bash", "b2", { command: "pwd" }));
 		follow.updateContent(second);
 
-		hooks.settleReplayedRound();
+		hooks.settleIdleRound();
 		const summaries = renderText(chat).filter((line) => /Ran for/.test(line));
 		// 同一 agent turn 里不带用户消息隔断的 text+toolCall 仍归同一回合。
 		assert.deepEqual(summaries.length, 1, `不应因正文拆回合: ${summaries}`);
@@ -1352,7 +1383,7 @@ test("compact：同一 turn 内 text+toolCall 消息不拆回合，用户消息�
 });
 
 test("compact：同一组件流式切换 text/toolCall 形态不拆回合", () => {
-	const { hooks, restore } = installHooks();
+	const { hooks, restore } = installHooks({ isIdle: () => true });
 	const chat = new Container() as any;
 	setToolMouseTui({ children: [chat] });
 	try {
@@ -1386,10 +1417,107 @@ test("compact：同一组件流式切换 text/toolCall 形态不拆回合", () =
 			],
 		});
 
-		hooks.settleReplayedRound();
+		hooks.settleIdleRound();
 		const summaries = renderText(chat).filter((line) => /Ran for/.test(line));
 		assert.equal(summaries.length, 1, `同一组件形态变化不拆回合: ${summaries}`);
 		assert.match(summaries[0] ?? "", /bash×1, grep×1/, `两次工具都计入: ${summaries}`);
+	} finally {
+		setToolMouseTui(null);
+		restore();
+	}
+});
+
+test("compact：同一 turn 内先出正文再出 toolCall，不拆出第二条摘要行", async () => {
+	const { hooks, restore } = installHooks();
+	const chat = new Container() as any;
+	setToolMouseTui({ children: [chat] });
+	try {
+		const ts = Date.now();
+		const first = {
+			role: "assistant",
+			timestamp: ts,
+			stopReason: "toolUse",
+			content: [
+				{ type: "thinking", thinking: "t1" },
+				{ type: "toolCall", id: "b1", name: "bash", arguments: { command: "one" } },
+			],
+		};
+		const anchor = new AssistantMessageComponent(first as any, true) as any;
+		const bash = tool("bash", "b1", { command: "one" });
+		chat.addChild(anchor);
+		chat.addChild(bash);
+		anchor.updateContent(first as any, false);
+		bash.executionStarted = true;
+		bash.updateDisplay();
+		bash.updateResult({ content: [{ type: "text", text: "ok" }], isError: false });
+
+		// 下一条消息流式：thinking → 正文 → toolCall，同一组件逐帧到达。
+		const stream = new AssistantMessageComponent(undefined as any, true) as any;
+		chat.addChild(stream);
+		const thinking = {
+			role: "assistant",
+			timestamp: ts + 1,
+			content: [{ type: "thinking", thinking: "t2" }],
+		};
+		stream.updateContent(thinking as any, true);
+		const withText = {
+			...thinking,
+			content: [...thinking.content, { type: "text", text: "now run more" }],
+		};
+		stream.updateContent(withText as any, true);
+		const withTools = {
+			...withText,
+			content: [
+				...withText.content,
+				{ type: "toolCall", id: "b2", name: "bash", arguments: { command: "two" } },
+				{ type: "toolCall", id: "r1", name: "read", arguments: { path: "a.ts" } },
+			],
+		};
+		stream.updateContent(withTools as any, true);
+		const bash2 = tool("bash", "b2", { command: "two" });
+		const read = tool("read", "r1", { path: "a.ts" });
+		chat.addChild(bash2);
+		chat.addChild(read);
+		for (const item of [bash2, read]) {
+			item.executionStarted = true;
+			item.updateDisplay();
+		}
+
+		const streaming = renderText(chat).filter((line) => /Running\.\.\.|Ran for/.test(line));
+		assert.equal(streaming.length, 1, `正文后接工具不另起摘要行: ${streaming}`);
+		assert.match(streaming[0] ?? "", /bash×2, read×1/, `两段工具计入同一条: ${streaming}`);
+
+		// 消息收尾 + 工具收尾：仍是一条摘要行。
+		stream.updateContent(withTools as any, false);
+		bash2.updateResult({ content: [{ type: "text", text: "ok" }], isError: false });
+		read.updateResult({ content: [{ type: "text", text: "ok" }], isError: false });
+		hooks.settleFinishedRound();
+		await settleFold();
+		const settled = renderText(chat).filter((line) => /Running\.\.\.|Ran for/.test(line));
+		assert.equal(settled.length, 1, `收尾后仍是一条: ${settled}`);
+		assert.match(settled[0] ?? "", /Ran for .*bash×2, read×1/);
+
+		// 最终回答（只有正文）才另起，摘要行留在正文之上。
+		const answer = new AssistantMessageComponent(undefined as any, true) as any;
+		chat.addChild(answer);
+		const finalText = {
+			role: "assistant",
+			timestamp: ts + 2,
+			content: [{ type: "text", text: "done!" }],
+		};
+		answer.updateContent(finalText as any, true);
+		answer.updateContent(finalText as any, false);
+		hooks.settleFinishedRound();
+		await settleFold();
+		const lines = renderText(chat);
+		const summaryAt = lines.findIndex((line) => /Ran for .*bash×2, read×1/.test(line));
+		const answerAt = lines.findIndex((line) => line.includes("done!"));
+		assert.ok(answerAt >= 0 && answerAt > summaryAt, `最终回答在摘要行之下: ${lines.join(" | ")}`);
+		assert.equal(
+			lines.filter((line) => /Running\.\.\.|Ran for/.test(line)).length,
+			1,
+			`最终回答不另起摘要行: ${lines.join(" | ")}`,
+		);
 	} finally {
 		setToolMouseTui(null);
 		restore();
@@ -1813,6 +1941,7 @@ test("compact live: 槽位卡内不重复展开入口，摘要行自己的 hint 
 	installCompactThinking(pi, {
 		useSummaryTitlesAsThinkingTitle: false,
 		previewLines: 3,
+		completedPreviewLines: null,
 		animationIntervalMs: 30,
 	});
 	emit("session_start", {}, ctx);
@@ -1860,6 +1989,33 @@ test("compact live: 槽位卡内不重复展开入口，摘要行自己的 hint 
 	}
 });
 
+test("compact live: 展开入口只取行尾窗口，长负载行不进正则", () => {
+	const payload = `\x1b[2m${"a".repeat(260 * 1024)}\x1b[22m`;
+	const startedAt = performance.now();
+	assert.equal(stripSlotHint(payload), payload, "无入口的图片负载行原样返回");
+	const elapsed = performance.now() - startedAt;
+	// 全行回溯的旧实现在这条输入上要几十秒；这里留足余量，只拦量级回归。
+	assert.ok(elapsed < 500, `负载行裁剪应为常数代价，实际 ${elapsed.toFixed(1)} ms`);
+
+	// 长行行尾真挂了入口时照旧剥离，前面的负载不动。
+	const body = "a".repeat(260 * 1024);
+	assert.equal(stripSlotHint(`${body}· click to show more`), body);
+
+	// 实际帧里行尾挂着零宽鼠标标记：入口照样剥掉，标记留着。
+	const marker = "\x1b_cc:t1:3\x07";
+	assert.equal(
+		stripSlotHint(`… 9 more lines · click to show more${marker}`),
+		`… 9 more lines${marker}`,
+	);
+
+	// 键名长度边界：32 与 33 字符都整段剥离，行首不留残字。
+	assert.equal(stripSlotHint(`${"x".repeat(32)} to expand`), "");
+	assert.equal(stripSlotHint(`${"x".repeat(33)} to expand`), "");
+
+	// 括注形式只去动作词，隐藏行计数与收尾括号保留。
+	assert.equal(stripSlotHint("(195 earlier lines, ctrl+o to expand)"), "(195 earlier lines)");
+});
+
 test("compact 展开卡：thinking 二次展开只多 1 行内卡 padding，工具卡不再叠内层底色", () => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-compact-nested-"));
 	const previousDir = process.env.PI_CODING_AGENT_DIR;
@@ -1879,6 +2035,7 @@ test("compact 展开卡：thinking 二次展开只多 1 行内卡 padding，工�
 	installCompactThinking(pi, {
 		useSummaryTitlesAsThinkingTitle: false,
 		previewLines: 3,
+		completedPreviewLines: null,
 		animationIntervalMs: 30,
 	});
 	emit("session_start", {}, ctx);
@@ -1978,6 +2135,7 @@ test("compact 展开卡：助手文本不进面板，工具卡保留底色", () 
 	installCompactThinking(pi, {
 		useSummaryTitlesAsThinkingTitle: false,
 		previewLines: 3,
+		completedPreviewLines: null,
 		animationIntervalMs: 30,
 	});
 	emit("session_start", {}, ctx);
@@ -2028,6 +2186,112 @@ test("compact 展开卡：助手文本不进面板，工具卡保留底色", () 
 	}
 });
 
+test("compact：收尾后 edit/write 外露行排到摘要行之下", async () => {
+	const { restore, hooks } = installHooks();
+	const chat = new Container() as any;
+	setToolMouseTui({ children: [chat] });
+	try {
+		const message = {
+			role: "assistant",
+			timestamp: Date.now(),
+			stopReason: "toolUse",
+			content: [
+				{ type: "text", text: "先写入" },
+				{ type: "toolCall", id: "b1", name: "bash", arguments: { command: "one" } },
+				{ type: "toolCall", id: "w1", name: "write", arguments: { path: "src/a.ts" } },
+			],
+		};
+		const anchor = new AssistantMessageComponent(message as any, true) as any;
+		const bash = tool("bash", "b1", { command: "one" });
+		const write = tool("write", "w1", { path: "src/a.ts", content: "x" });
+		chat.addChild(anchor);
+		anchor.updateContent(message as any);
+		chat.addChild(bash);
+		chat.addChild(write);
+		for (const item of [bash, write]) {
+			item.executionStarted = true;
+			item.updateDisplay();
+		}
+		bash.updateResult({ content: [{ type: "text", text: "line one" }], isError: false });
+		write.updateResult({ content: [], isError: false });
+
+		hooks.settleFinishedRound();
+		await settleFold();
+		const folded = renderText(chat);
+		const summaryAt = folded.findIndex((line) => /Ran for .*bash×1/.test(line));
+		const writeAt = folded.findIndex((line) => line.includes("write src/a.ts"));
+		assert.ok(
+			summaryAt >= 0 && writeAt > summaryAt,
+			`摘要行应在 write 之上: ${folded.join(" | ")}`,
+		);
+
+		// 展开接在摘要行原位：面板也在 write 之上，展开/收起不搬位。
+		anchor.setExpanded(true);
+		const expanded = renderText(chat);
+		const panelAt = expanded.findIndex((line) => line.includes("Bash one"));
+		const writeExpandedAt = expanded.findIndex((line) => line.includes("write src/a.ts"));
+		assert.ok(
+			panelAt >= 0 && writeExpandedAt > panelAt,
+			`面板应在 write 之上: ${expanded.join(" | ")}`,
+		);
+	} finally {
+		setToolMouseTui(null);
+		restore();
+	}
+});
+
+test("compact：消息级归属的 edit 行收尾后也排在摘要行之下", async () => {
+	const { restore, hooks } = installHooks();
+	const chat = new Container() as any;
+	setToolMouseTui({ children: [chat] });
+	try {
+		const ts = Date.now();
+		const message = {
+			role: "assistant",
+			timestamp: ts,
+			stopReason: "toolUse",
+			content: [
+				{ type: "thinking", thinking: "plan" },
+				{ type: "text", text: "跑一段工具" },
+				{ type: "toolCall", id: "b1", name: "bash", arguments: { command: "one" } },
+			],
+		};
+		const anchor = new AssistantMessageComponent(message as any, true) as any;
+		const bash = tool("bash", "b1", { command: "one" });
+		chat.addChild(anchor);
+		chat.addChild(bash);
+		anchor.updateContent(message as any);
+		bash.executionStarted = true;
+		bash.updateDisplay();
+
+		// 同一消息里又冒出 edit：封口但仍归属于本回合（消息级），bash 还在跑。
+		const withEdit = {
+			...message,
+			content: [
+				...message.content,
+				{ type: "toolCall", id: "e1", name: "edit", arguments: { path: "a.ts" } },
+			],
+		};
+		const edit = tool("edit", "e1", { path: "a.ts" });
+		chat.addChild(edit);
+		anchor.updateContent(withEdit as any);
+		edit.executionStarted = true;
+		edit.updateDisplay();
+		edit.updateResult({ content: [], details: { diff: "+x" }, isError: false });
+		bash.updateResult({ content: [{ type: "text", text: "line one" }], isError: false });
+		hooks.settleFinishedRound();
+		await settleFold();
+
+		const folded = renderText(chat);
+		const summaryAt = folded.findIndex((line) => /Ran for .*bash×1/.test(line));
+		const editAt = folded.findIndex((line) => /(?:✓|✗) edit a\.ts/.test(line));
+		assert.ok(summaryAt >= 0 && editAt > summaryAt, `摘要行应在 edit 之上: ${folded.join(" | ")}`);
+	} finally {
+		setToolMouseTui(null);
+		restore();
+	}
+});
+
 test("compact 展开面板留在摘要行原位，不跳到 write/edit 上方", () => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-compact-panel-anchor-"));
 	const previousDir = process.env.PI_CODING_AGENT_DIR;
@@ -2046,6 +2310,7 @@ test("compact 展开面板留在摘要行原位，不跳到 write/edit 上方", 
 	installCompactThinking(pi, {
 		useSummaryTitlesAsThinkingTitle: false,
 		previewLines: 3,
+		completedPreviewLines: null,
 		animationIntervalMs: 30,
 	});
 	emit("session_start", {}, ctx);
@@ -2130,6 +2395,7 @@ test("compact 展开卡：助手文本排在 thinking 前面，不被思考块�
 	installCompactThinking(pi, {
 		useSummaryTitlesAsThinkingTitle: false,
 		previewLines: 3,
+		completedPreviewLines: null,
 		animationIntervalMs: 30,
 	});
 	emit("session_start", {}, ctx);
@@ -2191,6 +2457,7 @@ test("compact 面板收起后重钉视口，不跳回展开前的位置", () => 
 	installCompactThinking(pi, {
 		useSummaryTitlesAsThinkingTitle: false,
 		previewLines: 3,
+		completedPreviewLines: null,
 		animationIntervalMs: 30,
 	});
 	emit("session_start", {}, ctx);
@@ -2273,6 +2540,7 @@ test("compact 折叠态工具卡复用 ccstyle 默认样式", () => {
 	installCompactThinking(pi, {
 		useSummaryTitlesAsThinkingTitle: false,
 		previewLines: 3,
+		completedPreviewLines: null,
 		animationIntervalMs: 30,
 	});
 	emit("session_start", {}, ctx);
@@ -2561,15 +2829,15 @@ test("compact edit/write：计数只在正文显示一处，0 行预览带颜色
 		assert.match(collapsed, /↳ diff \+1 -1 · .*to show more/);
 		assert.doesNotMatch(collapsed, /Input|Output|Details:/);
 
-		// 计数上色：+ 绿、- 红，其余保持 muted。
+		// 计数上色：+ 取 success、- 取 error，与 footer 的 git 计数同源。
 		setMessageDisplayTheme({
 			fg: (color: string, text: string) => `<${color}>${text}</${color}>`,
 		} as any);
 		// 主题在组件构造时固化，换主题要重新 updateResult 重建 rich diff。
 		edit.updateResult({ content: [], details: { diff: EDIT_DIFF }, isError: false });
 		const colored = edit.render(120).join("\n");
-		assert.match(colored, /<toolDiffAdded>\+1<\/toolDiffAdded>/);
-		assert.match(colored, /<toolDiffRemoved>-1<\/toolDiffRemoved>/);
+		assert.match(colored, /<success>\+1<\/success>/);
+		assert.match(colored, /<error>-1<\/error>/);
 		setMessageDisplayTheme(previousTheme);
 
 		// 多行预览同样只显示一处计数：标题无括号，diff 头行有。
@@ -2923,6 +3191,7 @@ test("refreshMountedTranscript asserts compact ownership before redraw (resume w
 		installCompactThinking(pi, {
 			useSummaryTitlesAsThinkingTitle: false,
 			previewLines: 0,
+			completedPreviewLines: null,
 			animationIntervalMs: 30,
 		});
 		await emit("session_start", {}, ctx);
@@ -2961,6 +3230,7 @@ test("session_start and session_tree keep the compact patch outermost over compa
 		installCompactThinking(pi, {
 			useSummaryTitlesAsThinkingTitle: false,
 			previewLines: 0,
+			completedPreviewLines: null,
 			animationIntervalMs: 30,
 		});
 		await emit("session_start", {}, ctx);
@@ -3012,6 +3282,7 @@ test("isStreaming survives the compact + compact-thinking patch chain (mermaid f
 		installCompactThinking(pi, {
 			useSummaryTitlesAsThinkingTitle: false,
 			previewLines: 0,
+			completedPreviewLines: null,
 			animationIntervalMs: 30,
 		});
 		// 真实链序：compact-thinking 先装，compact-mode 在其外层再装。
@@ -3046,3 +3317,380 @@ test("isStreaming survives the compact + compact-thinking patch chain (mermaid f
 		assistantPrototype.updateContent = originalUpdateContent;
 	}
 });
+
+test("compact：外层工具打断摘要段，前后各一条摘要行", () => {
+	const { restore } = installHooks();
+	const chat = new Container() as any;
+	setToolMouseTui({ children: [chat] });
+	try {
+		// 段一：inner 工具。
+		const m1 = {
+			role: "assistant",
+			timestamp: 1,
+			stopReason: "toolUse",
+			content: [{ type: "toolCall", id: "b1", name: "bash", arguments: { command: "one" } }],
+		};
+		const a1 = new AssistantMessageComponent(m1 as any, true) as any;
+		const bash = tool("bash", "b1", { command: "one" });
+		chat.addChild(a1);
+		chat.addChild(bash);
+		a1.updateContent(m1);
+
+		// 段二：edit 外层行（新消息、新回合）。
+		const m2 = {
+			role: "assistant",
+			timestamp: 2,
+			stopReason: "toolUse",
+			content: [{ type: "toolCall", id: "e1", name: "edit", arguments: { path: "a.ts" } }],
+		};
+		const a2 = new AssistantMessageComponent(m2 as any, true) as any;
+		const edit = tool("edit", "e1", { path: "a.ts" });
+		chat.addChild(a2);
+		chat.addChild(edit);
+		a2.updateContent(m2);
+
+		// 段三：inner 工具再续。
+		const m3 = {
+			role: "assistant",
+			timestamp: 3,
+			stopReason: "toolUse",
+			content: [{ type: "toolCall", id: "r1", name: "read", arguments: { path: "a.ts" } }],
+		};
+		const a3 = new AssistantMessageComponent(m3 as any, true) as any;
+		const read = tool("read", "r1", { path: "a.ts" });
+		chat.addChild(a3);
+		chat.addChild(read);
+		a3.updateContent(m3);
+
+		const tails = chat.children.filter(
+			(c: any) =>
+				isCompactAssistantComponent(c) &&
+				/(?:Running\.\.\.|Ran for)/.test(renderText(c).join("\n")),
+		);
+		assert.equal(tails.length, 2, `应有两条摘要行: ${chat.children.length}`);
+
+		// 段一已完结（edit 到来即 seal），段二 edit 独段无摘要，段三仍在跑。
+		const text = renderText(chat).join("\n");
+		assert.match(text, /Ran for .*bash×1/);
+		assert.match(text, /Running\.\.\..*read×1/);
+
+		// 顺序：a1, bash, tail1, a2, edit, a3, read, tail2。
+		const labels = chat.children.map((c: any) =>
+			c === tails[0]
+				? "tail1"
+				: c === tails[1]
+					? "tail2"
+					: c === a1
+						? "a1"
+						: c === a2
+							? "a2"
+							: c === a3
+								? "a3"
+								: "tool",
+		);
+		assert.deepEqual(labels, ["a1", "tool", "tail1", "a2", "tool", "a3", "tool", "tail2"]);
+	} finally {
+		setToolMouseTui(null);
+		restore();
+	}
+});
+
+test("compact：回合还有工具在跑时不提前翻成 Ran for，工具收尾后才收尾", async () => {
+	const { restore } = installHooks();
+	const chat = new Container() as any;
+	setToolMouseTui({ children: [chat] });
+	try {
+		const ts = Date.now();
+		const message = {
+			role: "assistant",
+			timestamp: ts,
+			stopReason: "toolUse",
+			content: [
+				{ type: "thinking", thinking: "plan" },
+				{ type: "text", text: "run bash" },
+				{ type: "toolCall", id: "b1", name: "bash", arguments: { command: "sleep 60" } },
+			],
+		};
+		const assistant = new AssistantMessageComponent(message as any, true) as any;
+		const bash = tool("bash", "b1", { command: "sleep 60" });
+		chat.addChild(assistant);
+		chat.addChild(bash);
+		assistant.updateContent(message as any);
+		bash.executionStarted = true;
+		bash.updateDisplay();
+		assert.match(renderText(chat).join("\n"), /Running\.\.\. .*bash×1/);
+
+		// 同一条消息里又冒出外层 edit 与另一个 inner 调用：本回合封口，但工具还在跑。
+		assistant.updateContent({
+			...message,
+			content: [
+				...message.content,
+				{ type: "toolCall", id: "e1", name: "edit", arguments: { path: "a.ts" } },
+				{ type: "toolCall", id: "r1", name: "read", arguments: { path: "a.ts" } },
+			],
+		} as any);
+		const running = renderText(chat).join("\n");
+		assert.match(running, /Running\.\.\. .*bash×1, read×1/, `活没干完不能收尾: ${running}`);
+		assert.doesNotMatch(running, /Ran for/);
+
+		// read 的组件后到，空窗合上；bash 仍在跑，摘要行继续等。
+		const read = tool("read", "r1", { path: "a.ts" });
+		chat.addChild(read);
+		assert.doesNotMatch(renderText(chat).join("\n"), /Ran for/);
+
+		// 工具拿到结果：挂起的收尾请求当场兑现，摘要行翻成 Ran for。
+		bash.updateResult({ content: [{ type: "text", text: "done" }], isError: false });
+		const settled = renderText(chat).join("\n");
+		assert.match(settled, /Ran for .*bash×1, read×1/, `工具收尾后应落成 Ran for: ${settled}`);
+	} finally {
+		setToolMouseTui(null);
+		restore();
+	}
+});
+
+test("compact：工具 id 已写入消息但组件未挂上时，收尾继续等", () => {
+	const { hooks, restore } = installHooks();
+	try {
+		const ts = Date.now();
+		const message = {
+			role: "assistant",
+			timestamp: ts,
+			content: [
+				{ type: "thinking", thinking: "plan" },
+				{ type: "toolCall", id: "b1", name: "bash", arguments: { command: "echo" } },
+			],
+		};
+		const assistant = new AssistantMessageComponent(message as any, false) as any;
+		// message_update 先写 toolCall，组件要等下一拍才 new。
+		assistant.updateContent(message as any, true);
+		assistant.updateContent(message as any, false);
+		hooks.settleFinishedRound();
+		const waiting = renderText(assistant).join("\n");
+		assert.match(waiting, /Running\.\.\./, `组件未挂上不能收尾: ${waiting}`);
+		assert.doesNotMatch(waiting, /Ran for/);
+
+		const bash = tool("bash", "b1", { command: "echo" });
+		bash.executionStarted = true;
+		bash.updateDisplay();
+		assert.doesNotMatch(renderText(assistant).join("\n"), /Ran for/);
+
+		bash.updateResult({ content: [{ type: "text", text: "ok" }], isError: false });
+		assert.match(renderText(assistant).join("\n"), /Ran for /);
+	} finally {
+		restore();
+	}
+});
+
+test("compact：组件已挂上但还没派发时，收尾继续等", () => {
+	const { hooks, restore } = installHooks();
+	try {
+		const ts = Date.now();
+		const message = {
+			role: "assistant",
+			timestamp: ts,
+			content: [{ type: "toolCall", id: "b1", name: "bash", arguments: { command: "echo" } }],
+		};
+		// Pi 在消息结束前就把 id 记进声明期，markExecutionStarted 要等工具真正派发。
+		noteStreamingToolCalls(message);
+		const assistant = new AssistantMessageComponent(message as any, false) as any;
+		const bash = tool("bash", "b1", { command: "echo" });
+		assistant.updateContent(message as any, false);
+		hooks.settleFinishedRound();
+		const waiting = renderText(assistant).join("\n");
+		assert.match(waiting, /Running\.\.\./, `未派发不能收尾: ${waiting}`);
+		assert.doesNotMatch(waiting, /Ran for/);
+
+		bash.executionStarted = true;
+		bash.updateDisplay();
+		assert.doesNotMatch(renderText(assistant).join("\n"), /Ran for/);
+
+		clearLiveToolCalls();
+		bash.updateResult({ content: [{ type: "text", text: "ok" }], isError: false });
+		assert.match(renderText(assistant).join("\n"), /Ran for /);
+	} finally {
+		clearLiveToolCalls();
+		restore();
+	}
+});
+
+test("compact：成员消息仍在流式时 agent_end 不提前收尾，流结束后才翻 Ran for", async () => {
+	const { restore, hooks } = installHooks();
+	try {
+		const ts = Date.now();
+		const message = {
+			role: "assistant",
+			timestamp: ts,
+			content: [
+				{ type: "thinking", thinking: "plan" },
+				{ type: "toolCall", id: "b1", name: "bash", arguments: { command: "echo" } },
+			],
+		};
+		const assistant = new AssistantMessageComponent(message as any, false) as any;
+		assistant.updateContent(message as any, true);
+		const bash = tool("bash", "b1", { command: "echo" });
+		bash.executionStarted = true;
+		bash.updateDisplay();
+		bash.updateResult({ content: [{ type: "text", text: "ok" }], isError: false });
+
+		// 工具已收尾，消息仍在流式：摘要行不能说 Ran for。
+		hooks.settleFinishedRound();
+		await new Promise((resolve) => setTimeout(resolve, 300));
+		assert.match(renderText(assistant).join("\n"), /Running\.\.\./);
+
+		// 消息流结束（isStreaming=false）后收尾才成立。
+		assistant.updateContent(
+			{ ...message, content: [...message.content, { type: "text", text: "hi" }] } as any,
+			false,
+		);
+		await settleFold();
+		assert.match(renderText(assistant).join("\n"), /Ran for /);
+	} finally {
+		restore();
+	}
+});
+
+test("compact：custom 通知不打断摘要段，原地留在成员之间", () => {
+	const { restore } = installHooks();
+	const chat = new Container() as any;
+	setToolMouseTui({ children: [chat] });
+	try {
+		const m1 = {
+			role: "assistant",
+			timestamp: 1,
+			stopReason: "toolUse",
+			content: [{ type: "toolCall", id: "b1", name: "bash", arguments: { command: "one" } }],
+		};
+		const a1 = new AssistantMessageComponent(m1 as any, true) as any;
+		const bash = tool("bash", "b1", { command: "one" });
+		chat.addChild(a1);
+		chat.addChild(bash);
+		a1.updateContent(m1);
+
+		// custom 通知插在回合中间：透明成员，不分段、不挪位。
+		const notice = new CustomMessageComponent(
+			{ role: "custom", customType: "test-notice", content: [], display: true } as any,
+			undefined,
+		) as any;
+		chat.addChild(notice);
+
+		const m2 = {
+			role: "assistant",
+			timestamp: 2,
+			stopReason: "toolUse",
+			content: [{ type: "toolCall", id: "b2", name: "bash", arguments: { command: "two" } }],
+		};
+		const a2 = new AssistantMessageComponent(m2 as any, true) as any;
+		const bash2 = tool("bash", "b2", { command: "two" });
+		chat.addChild(a2);
+		chat.addChild(bash2);
+		a2.updateContent(m2);
+
+		// 仍是一条摘要行，bash 计数合并。
+		const tails = chat.children.filter(
+			(c: any) =>
+				isCompactAssistantComponent(c) &&
+				/(?:Running\.\.\.|Ran for)/.test(renderText(c).join("\n")),
+		);
+		assert.equal(tails.length, 1, `通知不应拆段: ${chat.children.length}`);
+		assert.match(renderText(tails[0]).join("\n"), /bash×2/);
+		// 通知保持在 a1/bash 与 a2/bash2 之间，不被搬到摘要行之下。
+		const noticeIdx = chat.children.indexOf(notice);
+		const bashIdx = chat.children.indexOf(bash);
+		const a2Idx = chat.children.indexOf(a2);
+		assert.ok(noticeIdx > bashIdx && noticeIdx < a2Idx, `通知原地保留 (idx=${noticeIdx})`);
+	} finally {
+		setToolMouseTui(null);
+		restore();
+	}
+});
+
+for (const fullscreen of [false, true])
+	test(`compact 展开卡为内联图片留出全部占位行（${fullscreen ? "全屏" : "主屏"}）`, () => {
+		// kitty 协议的图片序列只写在锚点行，其余行是空占位行：
+		// 组合展开卡时按「首尾空行」裁掉它们，终端里图片仍会铺开盖住后面的内容。
+		setToolTuiFullscreen(fullscreen);
+		setCellDimensions({ widthPx: 9, heightPx: 18 });
+		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: false });
+		const dir = mkdtempSync(join(tmpdir(), "pi-compact-image-"));
+		const previousDir = process.env.PI_CODING_AGENT_DIR;
+		process.env.PI_CODING_AGENT_DIR = dir;
+		const previousMode = config.mode;
+		config.mode = "compact";
+		const writeMetadata = new WriteExecutionMetadataStore();
+		const { pi, ctx, emit } = extensionRuntime();
+		installCompactThinking(pi, {
+			useSummaryTitlesAsThinkingTitle: false,
+			previewLines: 3,
+			completedPreviewLines: null,
+			animationIntervalMs: 30,
+		});
+		emit("session_start", {}, ctx);
+		const hooks = installCompactMode({ writeMetadata });
+		try {
+			const message = {
+				role: "assistant",
+				timestamp: 1,
+				content: [
+					{
+						type: "toolCall",
+						id: "r1",
+						name: "read",
+						arguments: { path: "shot.png" },
+					},
+				],
+			};
+			const readTool = tool("read", "r1", { path: "shot.png" });
+			readTool.executionStarted = true;
+			readTool.updateDisplay?.();
+			const anchor = new AssistantMessageComponent(message as any, true) as any;
+			anchor.updateContent(message);
+			readTool.updateResult({
+				content: [
+					{ type: "text", text: "shot.png" },
+					{ type: "image", data: solidPngBase64(), mimeType: "image/png" },
+				],
+				isError: false,
+			});
+			anchor.setExpanded(true);
+			markCompactRoundToolExpanded(readTool);
+			readTool.setExpanded(true);
+
+			const lines: string[] = anchor.render(120);
+			const plain = (line: string): string =>
+				line
+					.replace(/\x1b_G[^\x1b]*\x1b\\/g, "")
+					.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
+					.replace(/\x1b\][^\x07]*\x07/g, "");
+			const imageRow = lines.findIndex((line) => line.includes("\x1b_G"));
+			assert.ok(imageRow >= 0, `展开卡里应保留图片锚点行: ${lines.map(plain).join("\n")}`);
+			const rows = Number(
+				/(?:^|,)r=(\d+)/.exec(/\x1b_G([^;]*);/.exec(lines[imageRow])?.[1] ?? "")?.[1],
+			);
+			assert.ok(rows > 1, `测试图片应占多行，实际 r=${rows}`);
+			assert.ok(
+				imageRow + rows <= lines.length,
+				`图片占 ${rows} 行，卡里只剩 ${lines.length - imageRow} 行（后面的内容会被盖住）`,
+			);
+			for (let index = imageRow + 1; index < imageRow + rows; index++) {
+				assert.equal(plain(lines[index]).trim(), "", `图片占位行不该有文本: 第 ${index} 行`);
+				// 主屏渲染器靠「锚点行 + 其后连续零宽行」给图片预留行；
+				// 全屏渲染器最后画图片，占位行铺满底色，图片旁不再断开。
+				assert.equal(
+					visibleWidth(lines[index]),
+					fullscreen ? 120 : 0,
+					`图片占位行宽度不对: 第 ${index} 行`,
+				);
+			}
+			// 锚点行行尾不能补底色空格：那些格子就在图片首行上。
+			assert.ok(visibleWidth(lines[imageRow]) <= 4, "图片锚点行不该补底色空格");
+		} finally {
+			setToolTuiFullscreen(undefined as any);
+			hooks.shutdown();
+			config.mode = previousMode;
+			emit("session_shutdown", {}, ctx);
+			resetCapabilitiesCache();
+			if (previousDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = previousDir;
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});

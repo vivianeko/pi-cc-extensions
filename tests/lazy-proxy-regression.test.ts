@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
 	AssistantMessageComponent,
+	CustomMessageComponent,
 	getMarkdownTheme,
 	initTheme,
 	SkillInvocationMessageComponent,
@@ -18,14 +19,17 @@ import claudeCodeStyleExtension, {
 import { showTextPreview } from "../extensions/feature/context.ts";
 import { config } from "../extensions/config/config.ts";
 import { sharedToolHoverState, isToolCallHovered } from "../extensions/renderer/mouse/hover.ts";
+import { resetToolHoverState } from "../extensions/renderer/mouse/interaction.ts";
+import { patchRegistry, TOOL_HOVER_STATE_KEY } from "../extensions/utils/patch-keys.ts";
 import { getScrollButtonVisible } from "../extensions/renderer/mouse/scroll.ts";
+import { createLazyProxy } from "./fixtures/lazy-tui.ts";
 import { installCompactMode } from "../extensions/renderer/compact-mode.ts";
 import {
 	getMessageDisplayTheme,
 	installMessageDisplayRendering,
 	setMessageDisplayTheme,
 } from "../extensions/renderer/tool/message-display.ts";
-import { ToolGroupComponent } from "../extensions/renderer/tool/grouping.ts";
+import { installToolGrouping, ToolGroupComponent } from "../extensions/renderer/tool/grouping.ts";
 import {
 	installCompactThinking,
 	ThinkingPreviewBlock,
@@ -36,39 +40,12 @@ import {
 	DEFAULT_TOOL_DISPLAY_CONFIG,
 } from "../extensions/renderer/tool/diff/index.ts";
 import { insetComponent } from "../extensions/renderer/tool/result.ts";
+import { renderSubagentNotification } from "../extensions/renderer/tool/subagent-notification.ts";
 
 // 0.84+ 的稳定 TUI 引用会在 renderer 切换时重绑方法。插件不得捕获后回写
 // doRender/render/handleInput；regular 的工具点击改为按左键输入即时捕获内存 frame。
 
 initTheme("dark");
-
-/** 精确模拟 Pi 0.84.1 createInteractiveTuiReference 的 renderer 重绑语义。 */
-function createLazyProxy<T extends object>(getRenderer: () => T): T {
-	return new Proxy({} as T, {
-		get: (_target, property) => {
-			const tui = getRenderer();
-			const value = Reflect.get(tui, property, tui);
-			if (typeof value !== "function") return value;
-			let methodTui = tui;
-			let method = value;
-			return (...args: any[]) => {
-				const currentTui = getRenderer();
-				if (currentTui !== methodTui) {
-					const currentMethod = Reflect.get(currentTui, property, currentTui);
-					if (typeof currentMethod !== "function") {
-						throw new TypeError(`not callable: ${String(property)}`);
-					}
-					methodTui = currentTui;
-					method = currentMethod;
-				}
-				return Reflect.apply(method, methodTui, args);
-			};
-		},
-		set: (_target, property, value) => Reflect.set(getRenderer(), property, value),
-		has: (_target, property) => Reflect.has(getRenderer(), property),
-		getPrototypeOf: () => Reflect.getPrototypeOf(getRenderer()),
-	});
-}
 
 function runtime() {
 	const events = new Map<string, Function>();
@@ -595,30 +572,7 @@ test("lazy-proxy tui: fullscreen tool clicks expand and official input passes th
 	tui.handleViewportInput("\x1b[5~"); // PageUp
 	await new Promise<void>((resolve) => process.nextTick(resolve));
 	assert.ok(ui.widget.render(80)[0]?.includes("↓"), "PageUp away from bottom shows the button");
-	ui.inputHandler?.("\x1b[8^"); // Ctrl+End 官方不消费，经 onTerminalInput 回到底部
-	assert.equal(renderer.scrollBottomCalls, 2, "Ctrl+End scrolls to bottom");
-	assert.deepEqual(ui.widget.render(80), []);
 	installToolMouseInteraction({});
-});
-
-test("lazy-proxy tui: official jump-to-latest overlay is disabled", () => {
-	const previousMode = config.mode;
-	const tool = createTool("tool-overlay");
-	const { terminal } = createTerminalFixture();
-	const renderer = new FullscreenRenderer(tool, null, terminal);
-	const indicator = () => "Jump to latest message";
-	(renderer as any).scrollToEndIndicator = indicator;
-	const tui = createLazyProxy(() => renderer);
-	const ui = createUi(tui);
-	try {
-		config.mode = "on";
-		installToolMouseInteraction(ui.ctx);
-		ui.widget.render(80);
-		assert.equal((renderer as any).scrollToEndIndicator, undefined, "官方 overlay 已关掉");
-	} finally {
-		config.mode = previousMode;
-		installToolMouseInteraction({});
-	}
 });
 
 test("lazy-proxy tui: off mode keeps official jump-to-latest overlay", () => {
@@ -792,6 +746,7 @@ test("lazy-proxy tui: fullscreen compact expanded round thinking hint expands in
 	installCompactThinking(pi, {
 		useSummaryTitlesAsThinkingTitle: false,
 		previewLines: 0,
+		completedPreviewLines: null,
 		animationIntervalMs: 30,
 	});
 	emit("session_start", {}, thinkingCtx);
@@ -1032,7 +987,7 @@ test("lazy-proxy tui: expanding a tool keeps every message of the same round ope
 	}
 });
 
-test("lazy-proxy tui: fullscreen hover uses scroll ancestor content width after reload", async () => {
+test("lazy-proxy tui: fullscreen hover uses scroll ancestor content width", () => {
 	const wrap = (label: string) => ({
 		render: (width: number) => (width === 80 ? [label] : [label, `${label}-2`]),
 		invalidate() {},
@@ -1081,14 +1036,13 @@ test("lazy-proxy tui: fullscreen hover uses scroll ancestor content width after 
 	tui.handleViewportInput(`\x1b[<35;${hintCol};8M`);
 	assert.equal(sharedToolHoverState().toolCallId, "width-tool-b");
 	assert.equal(renderer.renderCalls, rendersBefore + 1);
-	// isToolCallHovered 已移入 hover.ts（interaction.ts 不再 re-export）；
-	// reload 语义不变：reset 走 interaction.ts 原生导出，状态读 globalThis 槽。
+	// isToolCallHovered 已移入 hover.ts（interaction.ts 不再 re-export）。
 	assert.equal(isToolCallHovered("width-tool-b"), true);
-	const reloadSpecifier = `../extensions/renderer/mouse/interaction.ts?reload=${Date.now()}`;
-	const reloadedMouse: typeof import("../extensions/renderer/mouse/interaction.ts") = await import(
-		reloadSpecifier
-	);
-	reloadedMouse.resetToolHoverState();
+	// /reload 会重新求值模块，hover 状态因此挂在 globalThis 的注册表槽里。
+	// 断言槽与当前状态是同一对象，就等价于「另一份模块实例读到的是同一份」，
+	// 不必真的再加载一份文件（那会让覆盖率报表把同文件的两份数据合并错）。
+	assert.equal(patchRegistry.get(TOOL_HOVER_STATE_KEY), sharedToolHoverState());
+	resetToolHoverState();
 	assert.equal(isToolCallHovered("width-tool-b"), false, "hover state is shared across reloads");
 	installToolMouseInteraction({});
 });
@@ -1130,6 +1084,60 @@ test("lazy-proxy tui: fullscreen multitool group hover and click toggle", async 
 	tui.handleViewportInput(`\x1b[<0;${hintCol};2m`);
 	assert.equal((group as any).expanded, false, "single click collapses all children");
 	installToolMouseInteraction({});
+});
+
+test("lazy-proxy tui: notification-only groups share hover, click and selection handling", () => {
+	for (const batched of [false, true]) {
+		const hooks = installToolGrouping(() => true);
+		try {
+			const details = (id: string) => ({ id, status: "completed", resultPreview: "saved preview" });
+			const note = (data: object) =>
+				new CustomMessageComponent(
+					{
+						role: "custom",
+						customType: "subagent-notification",
+						content: "saved notification",
+						display: true,
+						timestamp: 1,
+						details: data,
+					} as any,
+					renderSubagentNotification,
+				);
+			const notes = batched
+				? [note({ ...details("first"), others: [details("second")] })]
+				: [note(details("first")), note(details("second"))];
+			const parent = new Container();
+			for (const notification of notes) parent.addChild(notification);
+			const group = parent.children[0];
+			assert.ok(group instanceof ToolGroupComponent);
+			const { terminal } = createTerminalFixture();
+			const renderer = new FullscreenRenderer(group, null, terminal);
+			const tui = createLazyProxy(() => renderer);
+			const ui = createUi(tui);
+			installToolMouseInteraction(ui.ctx);
+			renderer.currentLayout = fullscreenLayout(group, ui.widget);
+			const hintCol = group.render(80)[1]!.indexOf("click to show more") + 1;
+			assert.ok(hintCol > 0);
+			tui.handleViewportInput(`\x1b[<35;${hintCol};2M`);
+			assert.equal((group as any).hintHovered, true);
+			tui.handleViewportInput(`\x1b[<0;${hintCol};2M`);
+			assert.equal(group.expanded, true);
+			for (const notification of notes) assert.equal((notification as any)._expanded, true);
+			renderer.currentLayout = fullscreenLayout(group, ui.widget);
+			tui.handleViewportInput("\x1b[<0;4;4M");
+			tui.handleViewportInput("\x1b[<32;10;5M");
+			tui.handleViewportInput("\x1b[<0;10;5m");
+			assert.equal(group.expanded, true, "selection drags do not collapse the group");
+			tui.handleViewportInput("\x1b[<0;1;2M");
+			assert.equal(group.expanded, true, "collapse waits for release");
+			tui.handleViewportInput("\x1b[<0;1;2m");
+			assert.equal(group.expanded, false);
+			for (const notification of notes) assert.equal((notification as any)._expanded, false);
+		} finally {
+			installToolMouseInteraction({});
+			hooks.shutdown();
+		}
+	}
 });
 
 test("lazy-proxy tui: official tool cards collapse on release", () => {
@@ -1202,6 +1210,7 @@ test("lazy-proxy tui: single click collapses thinking after preview rebuild", as
 	installCompactThinking(pi, {
 		useSummaryTitlesAsThinkingTitle: false,
 		previewLines: 3,
+		completedPreviewLines: null,
 		animationIntervalMs: 30,
 	});
 	emit("session_start", {}, thinkingCtx);
@@ -1212,7 +1221,7 @@ test("lazy-proxy tui: single click collapses thinking after preview rebuild", as
 		bg: (_slot: string, text: string) => text,
 	} as any;
 	const makeBlock = () =>
-		new ThinkingPreviewBlock("Thought for 1s", body, 1, timestamp, (text) => text, theme);
+		new ThinkingPreviewBlock("Thought for 1s", body, 1, timestamp, (text) => text, theme, 0, false);
 	const first = makeBlock();
 	const { terminal } = createTerminalFixture();
 	const renderer = new FullscreenRenderer(first, null, terminal);
@@ -1259,6 +1268,7 @@ test("lazy-proxy tui: thinking collapse targets the run under the pointer", asyn
 	installCompactThinking(pi, {
 		useSummaryTitlesAsThinkingTitle: false,
 		previewLines: 3,
+		completedPreviewLines: null,
 		animationIntervalMs: 30,
 	});
 	emit("session_start", {}, thinkingCtx);
@@ -1276,6 +1286,7 @@ test("lazy-proxy tui: thinking collapse targets the run under the pointer", asyn
 		(text) => text,
 		theme,
 		0,
+		false,
 	);
 	const runB = new ThinkingPreviewBlock(
 		"Thought for 2s",
@@ -1285,6 +1296,7 @@ test("lazy-proxy tui: thinking collapse targets the run under the pointer", asyn
 		(text) => text,
 		theme,
 		4,
+		false,
 	);
 	runA.setExpanded(true);
 	runB.setExpanded(true);
@@ -1343,6 +1355,122 @@ test("lazy-proxy tui: fullscreen skill hint click expands like other cards", asy
 	} finally {
 		installToolMouseInteraction({});
 		dispose();
+		config.mode = previousMode;
+	}
+});
+
+test("lazy-proxy tui: fullscreen standalone subagent hint highlights on hover", async () => {
+	const previousMode = config.mode;
+	config.mode = "on";
+	// 真实 ANSI：鼠标层按剥掉终端序列后的行尾识别提示，text 与 dim 用不同色号区分。
+	const ansiTheme = {
+		fg: (color: string, text: string) =>
+			`\x1b[${color === "text" ? "97" : color === "dim" ? "90" : "37"}m${text}\x1b[39m`,
+	};
+	const notification = new CustomMessageComponent(
+		{
+			role: "custom",
+			customType: "subagent-notification",
+			content: "<task-notification>…</task-notification>",
+			display: true,
+			details: { id: "a43b4a9d-fcf9-4b9", status: "completed", toolUses: 2 },
+			timestamp: 1,
+		} as any,
+		(message, options) => renderSubagentNotification(message, options, ansiTheme as any),
+	);
+	const { terminal } = createTerminalFixture();
+	const renderer = new FullscreenRenderer(notification, null, terminal);
+	const tui = createLazyProxy(() => renderer);
+	const ui = createUi(tui);
+	try {
+		installToolMouseInteraction(ui.ctx);
+		const lines = notification.render(80);
+		const row = lines.findIndex((line: string) => line.includes("click to show more"));
+		assert.ok(row >= 0, "standalone row carries the hint");
+		const plain = lines[row]!.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "");
+		const hintCol = plain.indexOf("click to show more") + 1;
+		const hint = () => notification.render(80)[row] ?? "";
+		assert.ok(hint().includes("\x1b[90mclick to show more"), "the hint starts dim");
+		tui.handleViewportInput(`\x1b[<35;${hintCol + 2};${row + 1}M`);
+		assert.ok(hint().includes("\x1b[97mclick to show more"), "hovering the hint highlights it");
+		tui.handleViewportInput(`\x1b[<35;3;${row + 1}M`);
+		assert.ok(hint().includes("\x1b[90mclick to show more"), "the row text is not a hover target");
+	} finally {
+		installToolMouseInteraction({});
+		config.mode = previousMode;
+	}
+});
+
+test("lazy-proxy tui: fullscreen standalone subagent rows click like other message cards", async () => {
+	const previousMode = config.mode;
+	config.mode = "on";
+	const notification = (id: string) =>
+		new CustomMessageComponent(
+			{
+				role: "custom",
+				customType: "subagent-notification",
+				content: "<task-notification>…</task-notification>",
+				display: true,
+				details: { id, status: "completed", toolUses: 2, resultPreview: "Done." },
+				timestamp: 1,
+			} as any,
+			(message, options) =>
+				renderSubagentNotification(message, options, {
+					fg: (_color: string, text: string) => text,
+					bg: (_slot: string, text: string) => text,
+				} as any),
+		);
+	const first = notification("first-agent");
+	const second = notification("second-agent");
+	const { terminal } = createTerminalFixture();
+	const renderer = new FullscreenRenderer(first, null, terminal);
+	const relayout = () => {
+		renderer.currentLayout = fullscreenLayout([first, second], null);
+	};
+	relayout();
+	const tui = createLazyProxy(() => renderer);
+	const ui = createUi(tui);
+	const expanded = (component: any) =>
+		component.render(80).join("\n").includes("Saved result preview");
+	const hintAt = (component: any, offset: number) => {
+		const lines = component.render(80);
+		const row = lines.findIndex((line: string) => line.includes("click to show more"));
+		return { row: offset + row + 1, col: lines[row].indexOf("click to show more") + 3 };
+	};
+	try {
+		installToolMouseInteraction(ui.ctx);
+		const firstHint = hintAt(first, 0);
+		tui.handleViewportInput(`\x1b[<0;3;${firstHint.row}M`);
+		assert.equal(expanded(first), false, "clicking the row text is not a toggle");
+		tui.handleViewportInput(`\x1b[<0;${firstHint.col};${firstHint.row}M`);
+		assert.equal(expanded(first), true, "clicking the hint expands it");
+
+		first.invalidate();
+		assert.equal(expanded(first), true, "a rebuild keeps the clicked state");
+
+		relayout();
+		const secondHint = hintAt(second, first.render(80).length);
+		tui.handleViewportInput(`\x1b[<0;${secondHint.col};${secondHint.row}M`);
+		assert.equal(expanded(second), true);
+		assert.equal(expanded(first), false, "expanding one card collapses the others");
+
+		relayout();
+		const cardRow = first.render(80).length + 3;
+		tui.handleViewportInput(`\x1b[<0;5;${cardRow}M`);
+		assert.equal(expanded(second), true, "press alone does not collapse");
+		tui.handleViewportInput(`\x1b[<0;5;${cardRow}m`);
+		assert.equal(expanded(second), false, "a full click on the expanded card collapses it");
+
+		// 全局切换（Ctrl+O 经 setExpanded 下发）之后以全局为准。
+		relayout();
+		const again = hintAt(first, 0);
+		tui.handleViewportInput(`\x1b[<0;${again.col};${again.row}M`);
+		assert.equal(expanded(first), true);
+		first.setExpanded(true);
+		first.setExpanded(false);
+		assert.equal(expanded(first), false);
+	} finally {
+		installToolMouseInteraction({});
 		config.mode = previousMode;
 	}
 });

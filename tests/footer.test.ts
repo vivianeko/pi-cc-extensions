@@ -10,6 +10,7 @@ import {
 	FOOTER_NERD_ICON_CACHE,
 	FOOTER_NERD_ICON_GIT,
 	FOOTER_NERD_ICON_MCP,
+	FOOTER_NERD_ICON_TOKENS,
 	applyCustomFooter,
 	clearCustomFooter,
 	colorGitStatus,
@@ -22,7 +23,9 @@ import {
 	DEFAULT_FOOTER_CHIP_LAYOUT,
 	DEFAULT_FOOTER_LINE1_KEYS,
 	DEFAULT_FOOTER_LINE2_KEYS,
+	FOOTER_COST_KEY,
 	FOOTER_GIT_KEY,
+	FOOTER_TOKENS_KEY,
 	isBuiltinFooterKey,
 	PI_USAGE_KEY,
 	PI_USAGE_SOURCE,
@@ -64,6 +67,9 @@ test("normalizeConfig defaults enableCustomFooter on and honors explicit off", (
 		formatConfigStatus(normalizeConfig({ footerTokenRateTtft: false })),
 		/footerTokenRateTtft=off/,
 	);
+	assert.equal(normalizeConfig({}).footerSessionTokens, false);
+	assert.equal(normalizeConfig({ footerSessionTokens: true }).footerSessionTokens, true);
+	assert.match(formatConfigStatus(normalizeConfig({})), /footerSessionTokens=off/);
 });
 
 test("footerGitStatsMode defaults to working and accepts only known modes", () => {
@@ -108,8 +114,10 @@ test("footerGlyphs drops Nerd Font icons when disabled", () => {
 		git: FOOTER_NERD_ICON_GIT,
 		cache: FOOTER_NERD_ICON_CACHE,
 		mcp: FOOTER_NERD_ICON_MCP,
+		tokens: FOOTER_NERD_ICON_TOKENS,
 	});
-	assert.deepEqual(footerGlyphs(false), { git: "", cache: "", mcp: "" });
+	// token 芯片不能只剩数字：纯文本模式退回 Σ。
+	assert.deepEqual(footerGlyphs(false), { git: "", cache: "", mcp: "", tokens: "Σ" });
 });
 
 test("normalizeConfig defaults builtin chips on their original lines", () => {
@@ -143,6 +151,7 @@ test("normalizeFooterChipLayout migrates old plugin-only lines and keeps an expl
 		"cache",
 		"rate",
 		"cost",
+		"tokens",
 		"usage",
 		"ponytail",
 	]);
@@ -153,9 +162,49 @@ test("normalizeFooterChipLayout migrates old plugin-only lines and keeps an expl
 		footerLine1Keys: ["usage"],
 		footerLine3Keys: ["model", "git"],
 	});
-	assert.deepEqual(explicit.footerLine1Keys, ["usage"]);
+	// cost 被移走后 tokens 落到默认行末尾，芯片仍在布局里
+	assert.deepEqual(explicit.footerLine1Keys, ["usage", "tokens"]);
 	assert.deepEqual(explicit.footerLine2Keys, []);
 	assert.deepEqual(explicit.footerLine3Keys, ["model", "git"]);
+});
+
+test("normalizeFooterChipLayout inserts tokens next to cost on whichever line cost lives", () => {
+	const onLine1 = normalizeFooterChipLayout({
+		footerLine1Keys: ["model", FOOTER_COST_KEY, "ponytail"],
+		footerLine2Keys: [FOOTER_GIT_KEY],
+	});
+	assert.deepEqual(onLine1.footerLine1Keys, [
+		"model",
+		FOOTER_COST_KEY,
+		FOOTER_TOKENS_KEY,
+		"ponytail",
+	]);
+
+	const onLine2 = normalizeFooterChipLayout({
+		footerLine1Keys: ["model"],
+		footerLine2Keys: ["cwd", FOOTER_COST_KEY, FOOTER_GIT_KEY],
+	});
+	assert.deepEqual(onLine2.footerLine1Keys, ["model"]);
+	assert.deepEqual(onLine2.footerLine2Keys, [
+		"cwd",
+		FOOTER_COST_KEY,
+		FOOTER_TOKENS_KEY,
+		FOOTER_GIT_KEY,
+	]);
+});
+
+test("normalizeFooterChipLayout backfills tokens on the default line and keeps hidden tokens out", () => {
+	const emptyLine1 = normalizeFooterChipLayout({ footerLine2Keys: ["cwd", "git"] });
+	assert.deepEqual(emptyLine1.footerLine1Keys, ["tokens"]);
+	assert.deepEqual(emptyLine1.footerLine2Keys, ["cwd", "git"]);
+
+	const hidden = normalizeFooterChipLayout({
+		footerHiddenKeys: [FOOTER_TOKENS_KEY],
+		footerLine1Keys: ["model", FOOTER_COST_KEY],
+		footerLine2Keys: ["cwd", "git"],
+	});
+	assert.deepEqual(hidden.footerHiddenKeys, [FOOTER_TOKENS_KEY]);
+	assert.deepEqual(hidden.footerLine1Keys, ["model", FOOTER_COST_KEY]);
 });
 
 test("normalizeFooterChipLayout rewrites legacy localUsage and piUsage keys to pi-usage", () => {
@@ -170,6 +219,7 @@ test("normalizeFooterChipLayout rewrites legacy localUsage and piUsage keys to p
 		"cache",
 		"rate",
 		"cost",
+		"tokens",
 		PI_USAGE_KEY,
 		"usage",
 	]);
@@ -206,6 +256,8 @@ test("disabled custom footer leaves another extension's footer untouched", () =>
 
 test("defaultFooterLine sends usage-like keys to line1, git to line2, and skips extension model status", () => {
 	assert.equal(isSkippedFooterStatusKey("model"), true);
+	// usage 类插件常用 tokens 这个名字，不能让它覆盖内置芯片
+	assert.equal(isSkippedFooterStatusKey(FOOTER_TOKENS_KEY), true);
 	assert.equal(defaultFooterLine("usage"), 1);
 	assert.equal(defaultFooterLine("pi-grok-usage"), 1);
 	assert.equal(defaultFooterLine("cloud-quota"), 1);

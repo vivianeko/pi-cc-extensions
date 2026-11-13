@@ -578,10 +578,11 @@ test("a completed write reports UTF-8 bytes and keeps metadata after abort", asy
 	const path = join(directory, "target.txt");
 	const store = new WriteExecutionMetadataStore();
 	let abortReads = 0;
+	// pi 成功路径一共读 4 次 aborted：mkdir 前、mkdir 后、快照后、写完后。第 5 次才模拟取消。
 	const signal = {
 		get aborted() {
 			abortReads++;
-			return abortReads >= 4;
+			return abortReads >= 5;
 		},
 	} as AbortSignal;
 	try {
@@ -596,7 +597,7 @@ test("a completed write reports UTF-8 bytes and keeps metadata after abort", asy
 		assert.equal(await readFile(path, "utf8"), "你好");
 		assert.equal(store.get("completed")?.previousContent, "before");
 		assert.match(result.content[0]?.text ?? "", /6 bytes/);
-		assert.equal(abortReads, 3);
+		assert.equal(abortReads, 4, "成功路径应读 4 次 aborted；pi 的 abort 检查次数变了就要同步这里");
 
 		const empty = await executeWriteWithMetadata(
 			store,
@@ -614,6 +615,84 @@ test("a completed write reports UTF-8 bytes and keeps metadata after abort", asy
 		);
 		assert.match(empty.content[0]?.text ?? "", /0 bytes/);
 		assert.match(ascii.content[0]?.text ?? "", /2 bytes/);
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("写前快照期间 abort 不落盘也不报成功", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "ccstyle-write-snapshot-abort-"));
+	const path = join(directory, "target.txt");
+	const store = new WriteExecutionMetadataStore();
+	let reads = 0;
+	// 第 3 次读是快照返回后、真正落盘之前。读盘期间的取消会落在这次检查上。
+	const signal = {
+		get aborted() {
+			reads++;
+			return reads >= 3;
+		},
+	} as AbortSignal;
+	try {
+		await writeFile(path, "before");
+		await assert.rejects(
+			executeWriteWithMetadata(store, "snapshot", { path, content: "after" }, signal, directory),
+			/aborted/,
+			"快照期间取消必须抛错，不能静默落盘",
+		);
+		assert.equal(await readFile(path, "utf8"), "before");
+		assert.equal(store.get("snapshot"), undefined);
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("写已完成后官方那次 abort 检查不把写报成失败", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "ccstyle-write-late-abort-"));
+	const store = new WriteExecutionMetadataStore();
+	let reads = 0;
+	// 第 4 次读才是官方写完之后那次检查。快照后那次必须先放过。
+	const signal = {
+		get aborted() {
+			reads++;
+			return reads >= 4;
+		},
+	} as AbortSignal;
+	try {
+		const result = await executeWriteWithMetadata(
+			store,
+			"late",
+			{ path: "late.txt", content: "bye" },
+			signal,
+			directory,
+		);
+		assert.equal(await readFile(join(directory, "late.txt"), "utf8"), "bye");
+		assert.ok(store.get("late"), "快照保留，摘要行才显示 diff");
+		assert.match(result.content[0]?.text ?? "", /3 bytes/);
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("write 走官方路径解析：/mnt/<drive>/ 落到对应盘符而不是影子树", async (t) => {
+	if (process.platform !== "win32") return t.skip("盘符语义只在 Windows 宿主上成立");
+	const directory = await mkdtemp(join(tmpdir(), "ccstyle-wsl-"));
+	const store = new WriteExecutionMetadataStore();
+	const drive = directory[0]!.toLowerCase();
+	// WSL 报告给模型的路径：/mnt/c/Users/.../probe.txt
+	const posixPath = `/mnt/${drive}${directory.slice(2).replace(/\\/g, "/")}/probe.txt`;
+	const expected = join(directory, "probe.txt");
+	try {
+		const result = await executeWriteWithMetadata(
+			store,
+			"wsl",
+			{ path: posixPath, content: "hello" },
+			undefined,
+			process.cwd(),
+		);
+		assert.equal(await readFile(expected, "utf8"), "hello", "应落到盘符对应的真实路径");
+		assert.equal(store.get("wsl")?.fileExistedBeforeWrite, false);
+		// 文案仍是参数里的路径，与用户输入一致。
+		assert.match(result.content[0]?.text ?? "", /to \/mnt\//);
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}
@@ -647,14 +726,6 @@ test("default-mode write collapsed uses title stats and created hint", () => {
 		config.mode = previousMode;
 		hooks.shutdown();
 	}
-});
-
-test("normalizeConfig defaults writeDiffCollapsedLines to 0 and allows explicit values", () => {
-	assert.equal(normalizeConfig({}).writeDiffCollapsedLines, 0);
-	assert.equal(normalizeConfig({ writeDiffCollapsedLines: 0 }).writeDiffCollapsedLines, 0);
-	assert.equal(normalizeConfig({ writeDiffCollapsedLines: 12 }).writeDiffCollapsedLines, 12);
-	assert.equal(normalizeConfig({ editDiffCollapsedLines: 48 }).writeDiffCollapsedLines, 0);
-	assert.equal(normalizeConfig({ writeDiffCollapsedLines: -3 }).writeDiffCollapsedLines, 0);
 });
 
 test("third-party write ownership prevents registration", () => {

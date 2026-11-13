@@ -4,6 +4,7 @@
  */
 import { Text, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { config, getToolDisplayConfig, type CompactStyleMode } from "../../config/config.ts";
+import { expandedLineLimit } from "../transcript-scope.ts";
 import { isToolCallHovered } from "../mouse/hover.ts";
 import {
 	ASK_USER_QUESTION_TOOL_NAME,
@@ -30,6 +31,7 @@ import {
 	expandedBodyComponent,
 	formatToolDuration,
 	insetComponent,
+	renderCollapsedToolResult,
 	renderCollapsedToolResultToWidth,
 	textFromResult,
 	toolViewportWidth,
@@ -46,6 +48,12 @@ import {
 	toolIconColor,
 } from "./tool-state.ts";
 import { showMoreHintText } from "./names.ts";
+import { oneLine } from "../../utils/format.ts";
+import {
+	isFailedSubagentStatus,
+	measuredStats,
+	agentStatusLabel,
+} from "./subagent-notification.ts";
 
 /** 成功勾：亮绿 truecolor（与 message-display 一致）。 */
 const BRIGHT_GREEN = "[38;2;80;220;100m";
@@ -82,6 +90,8 @@ function renderDefault(tool: any, slot: "renderCall" | "renderResult", args: any
 	return new Text(fallback, 0, 0);
 }
 
+export const AGENT_TOOL_NAME = "Agent";
+
 type ParsedTask = { id: string; status: string; subject: string };
 
 function parseTaskList(text: string): ParsedTask[] {
@@ -117,7 +127,7 @@ function renderExpandedTaskResult(
 	if (toolName === "TaskList") {
 		const tasks = parseTaskList(text);
 		if (!tasks.length) return undefined;
-		const limit = Math.max(1, config.expandedPreviewMaxLines);
+		const limit = Math.max(1, expandedLineLimit(config.expandedPreviewMaxLines));
 		const rows = tasks.slice(0, limit).map((task) => {
 			const color =
 				task.status === "completed"
@@ -183,6 +193,155 @@ function shellDurationText(toolName: string, context: any, isPartial: boolean): 
 	if (!SHELL_TOOL_NAMES.has(toolName)) return "";
 	const elapsed = toolElapsedMs(context, isPartial);
 	return elapsed === undefined ? "" : formatToolDuration(elapsed);
+}
+
+/**
+ * 运行中的展开视图：与结束后同一份 Input / Output。
+ * 还没输出时用 Pending… 占位：空正文会被视图画成 Done，像已经跑完了。
+ * 纯空白（空格、换行、tab）同样算还没输出；非空正文保留原始缩进，不整体 trim。
+ * shell 的已用时间挂到视图尾部；取值函数每帧重算，秒数才跟着动画 tick 走。
+ */
+function renderRunningExpandedResult(toolName: string, result: any, context: any, theme: any): any {
+	const text = textFromResult(result);
+	const view = renderExpandedToolResult(
+		text.trim() ? text : "Pending…",
+		theme,
+		false,
+		context?.lastComponent,
+		context?.args,
+		context,
+		true,
+	);
+	if (isExpandedToolIoView(view) && SHELL_TOOL_NAMES.has(toolName)) {
+		view.setFooter(() => shellDurationText(toolName, context, true) || undefined);
+	}
+	return view;
+}
+
+/**
+ * 运行中的折叠行：`   ↳ Pending… · 12.4s · click to show more`。
+ * 提示必须留在行尾：collapsedHintHitbox 只认行尾，没有它这行既点不动也看不出能点。
+ * 已用时间在 render() 内取，动画 tick 才能带上新值。
+ */
+function renderRunningCollapsedResult(options: {
+	toolName: string;
+	context: any;
+	theme: any;
+	/** ask_user_question 的结果树用 1 格缩进，与它的 ├/└ 对齐。 */
+	prefix?: string;
+}): any {
+	const { toolName, context, theme, prefix } = options;
+	const toolCallId = context?.toolCallId;
+	const hintPrefix = theme.fg("dim", " · ");
+	const hint = hintPrefix + theme.fg("dim", showMoreHintText());
+	const hoveredHint = hintPrefix + theme.fg("text", showMoreHintText());
+	let cachedWidth: number | undefined;
+	let cachedBody: string | undefined;
+	let cachedLine: string | undefined;
+	let cachedHoveredLine: string | undefined;
+	return {
+		render(width: number) {
+			const elapsed = shellDurationText(toolName, context, true);
+			const body = elapsed ? `Pending… · ${elapsed}` : "Pending…";
+			if (cachedLine === undefined || cachedWidth !== width || cachedBody !== body) {
+				cachedWidth = width;
+				cachedBody = body;
+				cachedLine = theme.fg("muted", renderCollapsedToolResultToWidth(body, hint, width, prefix));
+				cachedHoveredLine = theme.fg(
+					"muted",
+					renderCollapsedToolResultToWidth(body, hoveredHint, width, prefix),
+				);
+			}
+			return [isToolCallHovered(toolCallId) ? cachedHoveredLine! : cachedLine];
+		},
+		invalidate(): void {},
+	};
+}
+
+/**
+ * Agent 的 renderResult：与 pi-subagents 保持同样的分支，但收敛成 ccstyle 的 ↳ 行。
+ * running/partial 转交原渲染器（只有它有 spinner frame 和 activity 文案）；
+ * background/completed/stopped/error 画单行摘要，展开态结果正文交给通用展开视图。
+ */
+function renderAgentResult(
+	originalTool: any,
+	result: any,
+	options: any,
+	theme: any,
+	context: any,
+	expanded: boolean,
+	isError: boolean,
+): any | undefined {
+	const details = result?.details;
+	const text = textFromResult(result);
+	// 没拿到子代理状态（pi-subagents 原始路径的兜底）就沿用通用渲染。
+	if (!details?.status) return undefined;
+
+	const isPartial = Boolean(options?.isPartial);
+	const status = String(details.status);
+
+	// running：pi-subagents 的 spinner/activity 组件才能实时动，原样转交。
+	if (isPartial || status === "running") {
+		return renderDefault(originalTool, "renderResult", [result, options, theme, context], text);
+	}
+
+	const stats = measuredStats(details).join(" · ");
+
+	const agentId = details.agentId ? `ID: ${details.agentId}` : "";
+	const tail = (body: string) => (stats ? `${body} · ${stats}` : body);
+
+	if (status === "background") {
+		if (!expanded) {
+			const body = tail(`Running in background${agentId ? ` · ${agentId}` : ""}`);
+			return new Text(theme.fg("muted", renderCollapsedToolResult(body, "")), 0, 0);
+		}
+		const view = renderExpandedToolResult(
+			`Running in background${agentId ? ` · ${agentId}` : ""}`,
+			theme,
+			false,
+			context?.lastComponent,
+			context?.args,
+			context,
+			true,
+		);
+		return view;
+	}
+
+	if (status === "completed" || status === "steered") {
+		if (!expanded) {
+			const label = status === "steered" ? "Wrapped up (turn limit)" : "Done";
+			const body = [label, stats].filter(Boolean).join(" · ");
+			return new Text(theme.fg("muted", renderCollapsedToolResult(body, "")), 0, 0);
+		}
+		const view = renderExpandedToolResult(
+			text || "Done",
+			theme,
+			Boolean(isError),
+			context?.lastComponent,
+			context?.args,
+			context,
+			true,
+		);
+		return view;
+	}
+
+	if (status === "stopped") {
+		const body = tail("Stopped");
+		return new Text(theme.fg("muted", renderCollapsedToolResult(body, "")), 0, 0);
+	}
+
+	// error / aborted：首行错误文案 + 统计，与通用失败行口径一致。
+	const label = agentStatusLabel(status);
+	const firstLine = text.split("\n").find((line) => line.trim()) ?? label;
+	const body = tail(oneLine(firstLine, 72));
+	return new Text(
+		theme.fg(
+			isFailedSubagentStatus(status) ? "error" : "muted",
+			renderCollapsedToolResult(body, ""),
+		),
+		0,
+		0,
+	);
 }
 
 /** 用 ccstyle call/result 包装任意工具定义。 */
@@ -294,8 +453,12 @@ export function createCcstyleTool(
 					cachedWidth = width;
 					cachedIcon = icon;
 					// 路径按最终可用宽度中间截断，避免整行二次截断隐藏文件名。
-					cachedLine = `${lead}${icon} ${renderToolSummary(summary, mainWidth, theme.fg.bind(theme))}${extraStyled}`;
-					return [truncateToWidth(cachedLine, viewportWidth, "")];
+					cachedLine = truncateToWidth(
+						`${lead}${icon} ${renderToolSummary(summary, mainWidth, theme.fg.bind(theme))}${extraStyled}`,
+						viewportWidth,
+						"",
+					);
+					return [cachedLine];
 				},
 				invalidate() {
 					cachedLine = undefined;
@@ -315,6 +478,20 @@ export function createCcstyleTool(
 
 			const expanded = isToolExpanded(options, context);
 			const isError = Boolean(options?.isError || context?.isError);
+			// Agent：running 转交原渲染器（spinner/activity 只有它有）；其余画 ↳ 摘要行。
+			// toolName 大小写宽松匹配：上游改名也不静默失效。
+			if (toolName.toLowerCase() === AGENT_TOOL_NAME.toLowerCase()) {
+				const agentResult = renderAgentResult(
+					originalTool,
+					result,
+					options,
+					theme,
+					context,
+					expanded,
+					isError,
+				);
+				if (agentResult) return agentResult;
+			}
 			// codemode：折叠态自己画子调用树，展开态给全部子调用与去掉脚本头的输出
 			if (toolName === CODEMODE_TOOL_NAME) {
 				if (!options?.isPartial) setToolVisualState(context, isError ? "error" : "success");
@@ -345,9 +522,11 @@ export function createCcstyleTool(
 			if (toolName === ASK_USER_QUESTION_TOOL_NAME) {
 				if (!options?.isPartial) setToolVisualState(context, isError ? "error" : "success");
 				if (options?.isPartial) {
-					// 折叠态 1 格缩进：与完成后的 ├/└ 对齐标题行的勾。
-					const pending = expanded ? "↳ Pending…" : " ↳ Pending…";
-					return new Text(theme.fg("muted", pending), 0, 0);
+					// 等待回答时也能展开看问题原文（Input 即 args.questions）；折叠态 1 格缩进。
+					if (expanded) return renderRunningExpandedResult(toolName, result, context, theme);
+					// 折叠后清掉展开视图，与通用 partial 折叠一致。
+					if (context?.state) context.state.ccstyleIoView = undefined;
+					return renderRunningCollapsedResult({ toolName, context, theme, prefix: " ↳ " });
 				}
 				if (expanded) {
 					return renderExpandedToolResult(
@@ -370,21 +549,11 @@ export function createCcstyleTool(
 				});
 			}
 			if (options?.isPartial) {
+				// 运行中也给和结束后同一份 Input / Output：命令全文与已产生的输出。
+				if (expanded) return renderRunningExpandedResult(toolName, result, context, theme);
 				// 折叠态保持 3 格：与完成后的 `   ↳ …` 同列，工具跑完那行不横跳。
-				// 展开态贴左（Box 提供 1 格 pad）。
-				const pending = expanded ? "↳ Pending…" : "   ↳ Pending…";
-				if (!SHELL_TOOL_NAMES.has(toolName)) {
-					return new Text(theme.fg("muted", pending), 0, 0);
-				}
-				// shell 运行中报已用时间：数字在 render() 内取，动画 tick 才能带上新值。
-				return {
-					render(width: number) {
-						const elapsed = shellDurationText(toolName, context, true);
-						const suffix = elapsed ? theme.fg("dim", ` · ${elapsed}`) : "";
-						return [truncateToWidth(theme.fg("muted", pending) + suffix, width, "")];
-					},
-					invalidate(): void {},
-				};
+				if (context?.state) context.state.ccstyleIoView = undefined;
+				return renderRunningCollapsedResult({ toolName, context, theme });
 			}
 
 			// shell：结果定型时定一次结束时间，这一行之后不再变。

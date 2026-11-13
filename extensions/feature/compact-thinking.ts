@@ -11,13 +11,9 @@ import {
 	type ExtensionAPI,
 	type Theme,
 } from "@earendil-works/pi-coding-agent";
-import {
-	getKeybindings,
-	truncateToWidth,
-	visibleWidth,
-	wrapTextWithAnsi,
-} from "@earendil-works/pi-tui";
+import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { Box, Markdown, Spacer, Text, type Component } from "@earendil-works/pi-tui";
+import { keyText } from "../utils/keybindings.ts";
 import { TOOL_CARD_BG_SLOT } from "../renderer/tool/tool-state.ts";
 import { isToolTuiFullscreen } from "../renderer/tool/names.ts";
 import {
@@ -26,6 +22,7 @@ import {
 	styleCompactThinkingText,
 } from "../renderer/compact-mode.ts";
 import { refreshMountedTranscript } from "../renderer/transcript-refresh.ts";
+import { isTranscriptComponent } from "../renderer/transcript-scope.ts";
 import {
 	COMPACT_THINKING_OWNER,
 	COMPACT_THINKING_PATCH_KEY,
@@ -41,6 +38,8 @@ type AssistantMessageComponentLike = InstanceType<typeof AssistantMessageCompone
 export type CompactThinkingConfig = {
 	useSummaryTitlesAsThinkingTitle: boolean;
 	previewLines: number;
+	/** 思考完成后的折叠预览行数；null = 跟随 previewLines（保持旧行为）。 */
+	completedPreviewLines: number | null;
 	animationIntervalMs: number;
 };
 
@@ -112,6 +111,7 @@ type PatchedPrototype = typeof AssistantMessageComponent.prototype & {
 const config: CompactThinkingConfig = {
 	useSummaryTitlesAsThinkingTitle: true,
 	previewLines: 3,
+	completedPreviewLines: null,
 	animationIntervalMs: 90,
 };
 
@@ -163,8 +163,8 @@ function restoreDurationEntries(
 }
 
 function getThinkingToggleHint() {
-	const keys = getKeybindings().getKeys("app.thinking.toggle");
-	return keys.length > 0 ? `${keys.join("/")} to expand` : undefined;
+	const keys = keyText("app.thinking.toggle");
+	return keys.length > 0 ? `${keys} to expand` : undefined;
 }
 
 function thinkingExpandAction(): string | undefined {
@@ -273,11 +273,12 @@ function layoutThinkingPreview(
 	text: string,
 	width: number,
 	padding: number,
+	previewLines: number,
 ): { visible: string[]; hiddenLines: number } {
-	if (!text || config.previewLines <= 0) return { visible: [], hiddenLines: 0 };
+	if (!text || previewLines <= 0) return { visible: [], hiddenLines: 0 };
 	const contentWidth = Math.max(1, width - padding * 2);
 	const budget = Math.max(
-		width * (config.previewLines + PREVIEW_BUDGET_SLACK_LINES),
+		width * (previewLines + PREVIEW_BUDGET_SLACK_LINES),
 		PREVIEW_BUDGET_MIN_CHARS,
 	);
 	let source = text;
@@ -298,8 +299,8 @@ function layoutThinkingPreview(
 		};
 		cachePreview(cacheKey, entry);
 	}
-	const hiddenLines = entry.hiddenBefore + Math.max(0, entry.lines.length - config.previewLines);
-	const visible = hiddenLines > 0 ? entry.lines.slice(-config.previewLines) : entry.lines;
+	const hiddenLines = entry.hiddenBefore + Math.max(0, entry.lines.length - previewLines);
+	const visible = hiddenLines > 0 ? entry.lines.slice(-previewLines) : entry.lines;
 	return { visible, hiddenLines };
 }
 
@@ -335,6 +336,8 @@ export class ThinkingPreviewBlock implements Component {
 	private style: (text: string) => string;
 	private theme: Theme | undefined;
 	private hintHovered = false;
+	/** 构造时的活动态：活动块用 previewLines，完成块用 completedPreviewLines。 */
+	private active: boolean;
 	private collapsedMemo:
 		| {
 				width: number;
@@ -351,8 +354,9 @@ export class ThinkingPreviewBlock implements Component {
 		padding: number,
 		messageTimestamp: number,
 		style: (text: string) => string,
-		theme?: Theme,
-		runStartIndex = 0,
+		theme: Theme | undefined,
+		runStartIndex: number,
+		active: boolean,
 	) {
 		this.heading = heading;
 		this.text = text;
@@ -361,6 +365,14 @@ export class ThinkingPreviewBlock implements Component {
 		this.runStartIndex = runStartIndex;
 		this.style = style;
 		this.theme = theme;
+		this.active = active;
+	}
+
+	/** 活动块用 previewLines；完成块用 completedPreviewLines（null 跟随 previewLines）。 */
+	private effectivePreviewLines(): number {
+		return this.active
+			? config.previewLines
+			: (config.completedPreviewLines ?? config.previewLines);
 	}
 
 	private paint(color: string, text: string): string {
@@ -393,7 +405,7 @@ export class ThinkingPreviewBlock implements Component {
 	private headingLines(width: number, hiddenLines: number, padding: number): string[] {
 		const hint = this.expanded
 			? undefined
-			: hiddenPreviewHint(hiddenLines, Boolean(this.text) && config.previewLines <= 0);
+			: hiddenPreviewHint(hiddenLines, Boolean(this.text) && this.effectivePreviewLines() <= 0);
 		if (!hint) return new Text(this.heading, padding, 0).render(width);
 		const rawHint = hint.prefix + hint.action + hint.suffix;
 		const contentWidth = Math.max(1, width - padding * 2);
@@ -411,7 +423,7 @@ export class ThinkingPreviewBlock implements Component {
 	}
 
 	private bodyLines(width: number, padding: number): { lines: string[]; hiddenLines: number } {
-		if (!this.text || (config.previewLines <= 0 && !this.expanded)) {
+		if (!this.text || (this.effectivePreviewLines() <= 0 && !this.expanded)) {
 			return { lines: [], hiddenLines: 0 };
 		}
 		if (this.expanded) {
@@ -420,7 +432,7 @@ export class ThinkingPreviewBlock implements Component {
 				hiddenLines: 0,
 			};
 		}
-		const preview = layoutThinkingPreview(this.text, width, padding);
+		const preview = layoutThinkingPreview(this.text, width, padding, this.effectivePreviewLines());
 		return { lines: preview.visible, hiddenLines: preview.hiddenLines };
 	}
 
@@ -447,7 +459,7 @@ export class ThinkingPreviewBlock implements Component {
 		const expandAction = thinkingExpandAction();
 		if (
 			this.collapsedMemo?.width === width &&
-			this.collapsedMemo.previewLines === config.previewLines &&
+			this.collapsedMemo.previewLines === this.effectivePreviewLines() &&
 			this.collapsedMemo.hintHovered === this.hintHovered &&
 			this.collapsedMemo.expandAction === expandAction
 		) {
@@ -464,7 +476,7 @@ export class ThinkingPreviewBlock implements Component {
 			: heading;
 		this.collapsedMemo = {
 			width,
-			previewLines: config.previewLines,
+			previewLines: this.effectivePreviewLines(),
 			hintHovered: this.hintHovered,
 			expandAction,
 			lines,
@@ -630,6 +642,11 @@ function compactThinking(pi: ExtensionAPI) {
 		message: AssistantMessage,
 		isStreaming?: boolean,
 	) {
+		// 浏览层副本：不改写思考块，也不当作最新消息跟踪。
+		if (isTranscriptComponent(this)) {
+			originalUpdateContent.call(this, message, isStreaming);
+			return;
+		}
 		const component = this as AssistantMessageComponentLike;
 		const self = this as unknown as AssistantInternals;
 		// isStreaming 丢失 → mermaid 流式误渲染来回闪。
@@ -715,6 +732,8 @@ function compactThinking(pi: ExtensionAPI) {
 			}
 			const runEndIndex = i - 1;
 			i--;
+			// Keep this run-scoped snapshot: a timestamp-only render query would mark
+			// earlier thinking runs active when one message alternates text and thinking.
 			const active = isActiveRun(message, runStartIndex, runEndIndex);
 			// OpenAI can spend several seconds reasoning before it emits the first
 			// summary token. Keep an empty active block visible as animated
@@ -759,6 +778,7 @@ function compactThinking(pi: ExtensionAPI) {
 					thinkingStyle,
 					activeTheme,
 					runStartIndex,
+					active,
 				),
 			);
 

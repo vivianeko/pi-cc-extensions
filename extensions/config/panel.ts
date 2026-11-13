@@ -30,22 +30,25 @@ import {
 } from "../feature/shell/footer-layout.ts";
 import { applyPromptEditor, clearPromptEditor } from "../feature/shell/prompt-editor.ts";
 import { applyStartupHeader, clearStartupHeader } from "../feature/shell/startup-header.ts";
+import { setInjectedKeybindings } from "../utils/keybindings.ts";
 import type { ToolGroupingHooks } from "../renderer/tool/grouping.ts";
 import {
 	config,
+	COMPLETED_THINKING_PREVIEW_LINES_VALUES,
 	DEFAULT_CONFIG,
 	DIFF_COLLAPSED_LINES_VALUES,
 	DIFF_INDICATOR_MODES,
 	DIFF_SPLIT_MIN_WIDTH_VALUES,
 	DIFF_VIEW_MODES,
-	EXCLUDE_RENDERER_CANDIDATES,
 	EXPANDED_INPUT_MAX_LINES_VALUES,
 	EXPANDED_OUTPUT_MAX_LINES_VALUES,
 	EXPANDED_PREVIEW_MAX_LINES_VALUES,
+	FOOTER_CONTEXT_LIMITS,
 	FOOTER_GIT_STATS_MODES,
 	FOOTER_TOKEN_RATE_MODES,
 	formatExcludeRenderers,
 	getCompactThinkingConfig,
+	pickCompletedPreviewLines,
 	pickPositiveInt,
 	pickPositiveNumber,
 	pickToolLabelClip,
@@ -59,9 +62,13 @@ import {
 	type Config,
 	type DiffIndicatorMode,
 	type DiffViewMode,
+	type FooterContextLimit,
 	type FooterGitStatsMode,
 	type FooterTokenRateMode,
 	type ScrollButtonMode,
+	isExcludedRenderer,
+	mergeExcludeRendererCandidates,
+	withExcludeRendererToggle,
 } from "./config.ts";
 
 /** renderer 注入的渲染副作用，面板自身不触碰渲染状态。 */
@@ -82,8 +89,8 @@ function modeSettingDescription(mode: CompactStyleMode): string {
 
 function excludeRenderersDescription(names: readonly string[]): string {
 	return names.length === 0
-		? "No tools excluded. Agent always keeps its dedicated renderer. Enter to toggle common tools."
-		: `Native renderer for: ${names.join(", ")}. Agent is always native. Enter to toggle.`;
+		? "No tools excluded. Enter to toggle common tools."
+		: `Native renderer for: ${names.join(", ")}. Enter to toggle.`;
 }
 
 function customFooterDescription(enabled: boolean): string {
@@ -107,6 +114,20 @@ function footerTokenRateTtftDescription(enabled: boolean): string {
 	return enabled
 		? "Append time to first token, e.g. (TTFT: 812ms) or (TTFT: 1.2s). Turn off to show the rate only."
 		: "Time to first token hidden. The rate chip shows tok/s only.";
+}
+
+function footerSessionTokensDescription(enabled: boolean): string {
+	return enabled
+		? "Cumulative tokens used in this conversation, summed from the session's usage.totalTokens. Turn off to hide it."
+		: "Conversation token total hidden.";
+}
+
+function footerContextLimitDescription(mode: FooterContextLimit): string {
+	if (mode === "compaction")
+		return "Context chip measures against Pi's auto-compaction point (window minus compaction.reserveTokens).";
+	if (mode === "both")
+		return "Context chip measures against the auto-compaction point and shows the full window in brackets.";
+	return "Context chip measures against the full model context window (default).";
 }
 
 function footerGitStatsDescription(mode: FooterGitStatsMode): string {
@@ -268,17 +289,13 @@ function buildExcludeRenderersSubmenu(
 	invalidate: () => void;
 	handleInput: (data: string) => void;
 } {
-	const candidates = [
-		...new Set([...EXCLUDE_RENDERER_CANDIDATES, ...config.excludeRenderers]),
-	].sort((a, b) => a.localeCompare(b));
+	// 候选与名单按大小写不敏感合并：存过 Agent 时不再多出一行 agent。
+	const candidates = mergeExcludeRendererCandidates(config.excludeRenderers);
 	const items = candidates.map((name) => ({
 		id: name,
 		label: name,
-		description:
-			name === "Agent"
-				? "Agent always uses its dedicated renderer and cannot be forced through ccstyle."
-				: `Use Pi native renderer for ${name} instead of Claude Code styling.`,
-		currentValue: config.excludeRenderers.includes(name) ? "exclude" : "style",
+		description: `Use Pi native renderer for ${name} instead of Claude Code styling.`,
+		currentValue: isExcludedRenderer(name, config.excludeRenderers) ? "exclude" : "style",
 		values: ["style", "exclude"],
 	}));
 	const list = new SettingsList(
@@ -286,10 +303,13 @@ function buildExcludeRenderersSubmenu(
 		Math.min(8, Math.max(4, items.length)),
 		getSettingsListTheme(),
 		(id: string, value: string) => {
-			const excluded = new Set(config.excludeRenderers);
-			if (value === "exclude") excluded.add(id);
-			else excluded.delete(id);
-			updateConfig({ excludeRenderers: [...excluded].sort((a, b) => a.localeCompare(b)) });
+			updateConfig({
+				excludeRenderers: withExcludeRendererToggle(
+					config.excludeRenderers,
+					id,
+					value === "exclude",
+				),
+			});
 			onLiveChange();
 		},
 		() => onClose(),
@@ -362,20 +382,28 @@ function buildValueInputSubmenu(
 	};
 }
 
-/** 数值项：预填当前值，空输入取消，非数字留下错误。 */
+/** 数值项：预填当前值，空输入取消，非法输入留下错误；allowFollow 时额外接受 follow。 */
 function buildNumberInputSubmenu(
 	theme: any,
 	setting: { label: string; currentValue: string },
 	closeSubmenu: (selected?: string) => void,
+	allowFollow = false,
 ) {
 	return buildValueInputSubmenu(
 		theme,
 		{
 			prompt: `  ${setting.label} — custom value:`,
 			initial: setting.currentValue,
-			hint: "  Enter to apply · Esc to go back",
-			accept: (raw) => (raw === "" ? undefined : Number.isFinite(Number(raw)) ? raw : null),
-			invalid: (raw) => `Invalid number: "${raw}"`,
+			hint: allowFollow
+				? "  Enter to apply · Esc to go back · follow = Preview lines"
+				: "  Enter to apply · Esc to go back",
+			accept: (raw) =>
+				raw === ""
+					? undefined
+					: (allowFollow && raw === "follow") || Number.isFinite(Number(raw))
+						? raw
+						: null,
+			invalid: (raw) => `${allowFollow ? "Invalid value" : "Invalid number"}: "${raw}"`,
 		},
 		closeSubmenu,
 	);
@@ -431,7 +459,10 @@ export async function showCcstylePanel(
 		return;
 	}
 
-	await ctx.ui.custom((tui: any, theme: any, _keybindings: any, done: () => void) => {
+	// 面板是一次提问：告诉宿主 pi 在等用户输入（OSC 7501）。
+	const blocked = { blocked: { kind: "question", message: "Adjusting ccstyle settings" } };
+	await ctx.ui.custom((tui: any, theme: any, keys: any, done: () => void) => {
+		setInjectedKeybindings(keys);
 		const modeSetting = {
 			id: "mode",
 			label: "Mode",
@@ -569,11 +600,22 @@ export async function showCcstylePanel(
 		const thinkingPreviewSetting = {
 			id: "previewLines",
 			label: "Preview lines",
-			description: "Thinking preview lines; 0 hides the preview body.",
+			description: "Thinking preview lines while a run is in progress; 0 hides the preview body.",
 			currentValue: String(config.previewLines),
 			values: [...THINKING_PREVIEW_LINES_VALUES],
 			submenu: (_current: string, closeSubmenu: (selected?: string) => void) =>
 				buildNumberInputSubmenu(theme, thinkingPreviewSetting, closeSubmenu),
+		};
+		const completedThinkingPreviewSetting = {
+			id: "completedPreviewLines",
+			label: "Completed preview",
+			description:
+				"Thinking preview lines once the run finishes; follow = same as Preview lines. Enter to type a custom value or follow.",
+			currentValue:
+				config.completedPreviewLines === null ? "follow" : String(config.completedPreviewLines),
+			values: [...COMPLETED_THINKING_PREVIEW_LINES_VALUES],
+			submenu: (_current: string, closeSubmenu: (selected?: string) => void) =>
+				buildNumberInputSubmenu(theme, completedThinkingPreviewSetting, closeSubmenu, true),
 		};
 		const thinkingAnimationSetting = {
 			id: "animationIntervalMs",
@@ -604,11 +646,11 @@ export async function showCcstylePanel(
 		};
 		const scrollButtonSetting = {
 			id: "scrollButtonMode",
-			label: "Scroll to bottom",
+			label: "Scroll button mode",
 			description:
 				config.scrollButtonMode === "dock"
 					? "Fullscreen: show the extension's dedicated Back to bottom row."
-					: "Fullscreen: use Pi's native floating Jump to latest overlay.",
+					: "Fullscreen: show the same Back to bottom text in Pi's native floating overlay.",
 			currentValue: config.scrollButtonMode,
 			values: [...SCROLL_BUTTON_MODES],
 		};
@@ -726,8 +768,8 @@ export async function showCcstylePanel(
 			id: "footerNerdIcons",
 			label: "Nerd Font icons",
 			description: config.footerNerdIcons
-				? "Git and cache chips use Nerd Font glyphs. Turn off for plain text."
-				: "Git and cache chips use plain text. No Nerd Font required.",
+				? "Git, cache and token chips use Nerd Font glyphs. Turn off for plain text."
+				: "Git, cache and token chips use plain text. No Nerd Font required.",
 			currentValue: config.footerNerdIcons ? "on" : "off",
 			values: ["on", "off"],
 		};
@@ -754,6 +796,13 @@ export async function showCcstylePanel(
 			currentValue: config.footerGitStatsMode,
 			values: FOOTER_GIT_STATS_MODES,
 		};
+		const footerContextLimitSetting = {
+			id: "footerContextLimit",
+			label: "Context limit",
+			description: footerContextLimitDescription(config.footerContextLimit),
+			currentValue: config.footerContextLimit,
+			values: FOOTER_CONTEXT_LIMITS,
+		};
 		const footerTokenRateSetting = {
 			id: "footerTokenRate",
 			label: "Token rate",
@@ -773,6 +822,13 @@ export async function showCcstylePanel(
 			label: "Token rate TTFT",
 			description: footerTokenRateTtftDescription(config.footerTokenRateTtft),
 			currentValue: config.footerTokenRateTtft ? "on" : "off",
+			values: ["on", "off"],
+		};
+		const footerSessionTokensSetting = {
+			id: "footerSessionTokens",
+			label: "Conversation tokens",
+			description: footerSessionTokensDescription(config.footerSessionTokens),
+			currentValue: config.footerSessionTokens ? "on" : "off",
 			values: ["on", "off"],
 		};
 		const pluginChipsSetting = {
@@ -840,6 +896,15 @@ export async function showCcstylePanel(
 				ctx.ui.notify(`Updated ${id}: ${footerCurrencyRateSetting.currentValue}`, "info");
 				return;
 			}
+			if (id === "footerContextLimit") {
+				updateConfig({ footerContextLimit: value as FooterContextLimit });
+				footerContextLimitSetting.currentValue = config.footerContextLimit;
+				footerContextLimitSetting.description = footerContextLimitDescription(
+					config.footerContextLimit,
+				);
+				ctx.ui.notify(`Updated ${id}: ${value}`, "info");
+				return;
+			}
 			if (id === "footerGitStatsMode") {
 				updateConfig({ footerGitStatsMode: value as FooterGitStatsMode });
 				footerGitStatsSetting.currentValue = config.footerGitStatsMode;
@@ -873,6 +938,14 @@ export async function showCcstylePanel(
 				ctx.ui.notify(`Updated ${id}: ${value}`, "info");
 				return;
 			}
+			if (id === "footerSessionTokens") {
+				const enabled = value === "on";
+				updateConfig({ footerSessionTokens: enabled });
+				footerSessionTokensSetting.currentValue = enabled ? "on" : "off";
+				footerSessionTokensSetting.description = footerSessionTokensDescription(enabled);
+				ctx.ui.notify(`Updated ${id}: ${value}`, "info");
+				return;
+			}
 			if (id === "enableEditorPrefix") {
 				const enabled = value === "on";
 				updateConfig({ enableEditorPrefix: enabled });
@@ -880,8 +953,9 @@ export async function showCcstylePanel(
 				editorPrefixSetting.description = enabled
 					? "Show ❯ before the input line; color follows thinking level / bash mode."
 					: "Plain input line, no ❯ glyph.";
-				if (enabled) applyPromptEditor(ctx);
-				else clearPromptEditor(ctx);
+				// pi 1.5.0 起 setEditorComponent 不会再把面板踢出渲染树：新编辑器等面板关闭后再出现。
+				if (config.enableEditorPrefix) applyPromptEditor(ctx, { force: true });
+				else clearPromptEditor(ctx, { force: true });
 				ctx.ui.notify(`Updated ${id}: ${value}`, "info");
 				return;
 			}
@@ -890,8 +964,8 @@ export async function showCcstylePanel(
 				updateConfig({ footerNerdIcons: enabled });
 				footerNerdIconsSetting.currentValue = enabled ? "on" : "off";
 				footerNerdIconsSetting.description = enabled
-					? "Git and cache chips use Nerd Font glyphs. Turn off for plain text."
-					: "Git and cache chips use plain text. No Nerd Font required.";
+					? "Git, cache and token chips use Nerd Font glyphs. Turn off for plain text."
+					: "Git, cache and token chips use plain text. No Nerd Font required.";
 				ctx.ui.notify(`Updated ${id}: ${value}`, "info");
 				return;
 			}
@@ -1002,6 +1076,13 @@ export async function showCcstylePanel(
 					updateConfig({ previewLines: pickPositiveInt(value, DEFAULT_CONFIG.previewLines, 0) });
 					thinkingPreviewSetting.currentValue = String(config.previewLines);
 					break;
+				case "completedPreviewLines":
+					updateConfig({
+						completedPreviewLines: value === "follow" ? null : pickCompletedPreviewLines(value),
+					});
+					completedThinkingPreviewSetting.currentValue =
+						config.completedPreviewLines === null ? "follow" : String(config.completedPreviewLines);
+					break;
 				case "animationIntervalMs":
 					updateConfig({
 						animationIntervalMs: pickPositiveNumber(value, DEFAULT_CONFIG.animationIntervalMs),
@@ -1020,7 +1101,7 @@ export async function showCcstylePanel(
 					scrollButtonSetting.description =
 						config.scrollButtonMode === "dock"
 							? "Fullscreen: show the extension's dedicated Back to bottom row."
-							: "Fullscreen: use Pi's native floating Jump to latest overlay.";
+							: "Fullscreen: show the same Back to bottom text in Pi's native floating overlay.";
 					break;
 				}
 				case "showStartupHeader": {
@@ -1089,16 +1170,23 @@ export async function showCcstylePanel(
 			{
 				id: "thinking",
 				label: "Thinking",
-				items: [thinkingTitleSetting, thinkingPreviewSetting, thinkingAnimationSetting],
+				items: [
+					thinkingTitleSetting,
+					thinkingPreviewSetting,
+					completedThinkingPreviewSetting,
+					thinkingAnimationSetting,
+				],
 			},
 			{
 				id: "footer",
 				label: "Footer",
 				items: [
 					customFooterSetting,
+					footerContextLimitSetting,
 					footerTokenRateSetting,
 					footerTokenRateModeSetting,
 					footerTokenRateTtftSetting,
+					footerSessionTokensSetting,
 					footerCurrencySetting,
 					footerCurrencyRateSetting,
 					footerNerdIconsSetting,
@@ -1207,7 +1295,7 @@ export async function showCcstylePanel(
 				tui.requestRender();
 			},
 		};
-	});
+	}, blocked);
 	// 面板卸下后主 transcript 重新挂载；再刷一次，吃掉打开期间扫树失败的切换。
 	hooks.refreshCurrentTranscript(ctx, toolGrouping);
 }

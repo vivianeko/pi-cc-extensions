@@ -4,7 +4,7 @@
  * 默认第一行：model  thinking · ██████░░░░ 45%/200k · 󰆼 42% · $0.01 · pi-usage · 其余 line1 芯片
  * 默认第二行：cwd in session ·  branch (+16 −1) · 其余 line2 芯片
  * 第三行：仅当 line3 有可见芯片时出现
- * model / context / cache / rate / cost / cwd / git 与插件芯片同一套排布，可换行、调序、隐藏
+ * model / context / cache / rate / cost / tokens / cwd / git 与插件芯片同一套排布，可换行、调序、隐藏
  *
  *  - line1 短芯片，· 分隔；缓存用 zentui 󰆼，费用 success
  *  - line2 用 zentui 句式 in / on + 
@@ -19,7 +19,7 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { config } from "../../config/config.ts";
+import { config, type FooterContextLimit } from "../../config/config.ts";
 import { stripAnsi } from "../../utils/ansi-text.ts";
 import { formatFooterCost } from "./footer-currency.ts";
 import { formatTokenCount } from "../../utils/format.ts";
@@ -31,6 +31,7 @@ import {
 	FOOTER_GIT_KEY,
 	FOOTER_MODEL_KEY,
 	FOOTER_RATE_KEY,
+	FOOTER_TOKENS_KEY,
 	PI_USAGE_KEY,
 	isBuiltinFooterKey,
 	isSkippedFooterStatusKey,
@@ -39,11 +40,111 @@ import {
 	type FooterChipLayout,
 } from "./footer-layout.ts";
 import { createGitStatsRefresher, readGitStats, type GitStats } from "./git-stats.ts";
+import { formatSessionTokenTotal, sessionEntryTokens } from "./session-tokens.ts";
 import { MCP_STATUS_KEY, buildMcpChip } from "./mcp-chip.ts";
 import { inputTextIndent } from "./prompt-editor.ts";
 import { currentTtftMs, displayTokenRate, formatTokenRate } from "./token-rate.ts";
 
 export { parseGitStats } from "./git-stats.ts";
+
+// Pi's built-in compaction.reserveTokens default (pi-coding-agent settings defaults).
+const PI_DEFAULT_COMPACTION_RESERVE_TOKENS = 16_384;
+/** How long a cached compaction limit is reused before settings are read again. */
+export const COMPACTION_LIMIT_REFRESH_MS = 30_000;
+
+type CompactionSettingsView = {
+	compaction?: {
+		enabled?: unknown;
+		reserveTokens?: unknown;
+		modelOverrides?: Record<string, unknown>;
+	};
+};
+
+type ModelRef = { provider?: string; id?: string } | undefined;
+
+/** A reserve value Pi accepts: a non-negative safe integer; anything else is ignored. */
+function validReserveTokens(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+/**
+ * Token count at which Pi auto-compacts: it compacts once context tokens exceed
+ * contextWindow − reserveTokens, resolving reserveTokens as model override, then
+ * compaction.reserveTokens, then Pi's default. Undefined when auto-compaction is
+ * off or the window is unknown or not larger than the reserve.
+ *
+ * Mirrors Pi's SettingsManager.getCompactionSettings and shouldCompact, which
+ * extensions cannot call; update this copy when those change. Where Pi throws on
+ * an invalid reserve value, this skips it and falls through to the next level.
+ */
+export function compactionLimitTokens(
+	contextWindow: number,
+	settings: CompactionSettingsView | undefined,
+	model: ModelRef,
+): number | undefined {
+	const compaction = settings?.compaction;
+	if (!(compaction?.enabled ?? true) || !(contextWindow > 0)) return undefined;
+	const override = model
+		? compaction?.modelOverrides?.[`${model.provider}/${model.id}`]
+		: undefined;
+	const overrideReserve =
+		typeof override === "object" && override !== null
+			? validReserveTokens((override as { reserveTokens?: unknown }).reserveTokens)
+			: undefined;
+	const reserve =
+		overrideReserve ??
+		validReserveTokens(compaction?.reserveTokens) ??
+		PI_DEFAULT_COMPACTION_RESERVE_TOKENS;
+	const limit = contextWindow - reserve;
+	return limit > 0 ? limit : undefined;
+}
+
+/**
+ * Caches compactionLimitTokens per model (provider/id) and context window, so a footer
+ * render does not read settings each frame (Pi's getSettings deep-copies them). The
+ * limit is recomputed when the model or window changes, or after
+ * COMPACTION_LIMIT_REFRESH_MS, which picks up settings edits.
+ */
+export function createCompactionLimitCache(
+	readSettings: () => CompactionSettingsView | undefined,
+	now: () => number = Date.now,
+): (contextWindow: number, model: ModelRef) => number | undefined {
+	let cached: { key: string; limit: number | undefined; readAt: number } | undefined;
+	return (contextWindow, model) => {
+		const key = `${model?.provider}/${model?.id}@${contextWindow}`;
+		const time = now();
+		if (cached?.key !== key || time - cached.readAt >= COMPACTION_LIMIT_REFRESH_MS) {
+			cached = {
+				key,
+				limit: compactionLimitTokens(contextWindow, readSettings(), model),
+				readAt: time,
+			};
+		}
+		return cached.limit;
+	};
+}
+
+/**
+ * Percent and denominator label of the context chip. "window" keeps Pi's figures;
+ * "compaction" measures against the compaction point; "both" also shows the window in
+ * brackets. Without a compaction point every mode falls back to the window.
+ */
+export function contextChipFigures(
+	usage: { tokens: number | null; contextWindow: number; percent: number | null },
+	compactionLimit: number | undefined,
+	mode: FooterContextLimit,
+): { percent: number | null; limitLabel: string } {
+	const windowLabel = formatTokenCount(usage.contextWindow);
+	if (mode === "window" || compactionLimit === undefined) {
+		return { percent: usage.percent, limitLabel: windowLabel };
+	}
+	const percent = usage.tokens === null ? null : (usage.tokens * 100) / compactionLimit;
+	const compactionLabel = formatTokenCount(compactionLimit);
+	return {
+		percent,
+		limitLabel: mode === "both" ? `${compactionLabel} (${windowLabel})` : compactionLabel,
+	};
+}
 
 const GIT_REFRESH_INTERVAL_MS = 10_000;
 const USAGE_REFRESH_INTERVAL_MS = 5 * 60 * 1000;
@@ -57,10 +158,26 @@ export const FOOTER_NERD_ICON_CACHE = "󰆼";
 // md power-plug：MCP 服务器连接数
 export const FOOTER_NERD_ICON_MCP = "\u{f06a5}";
 
-export function footerGlyphs(nerdIcons: boolean): { git: string; cache: string; mcp: string } {
+// md sigma：会话累计 token。与缓存、MCP 同属 md 图标，字高一致。
+export const FOOTER_NERD_ICON_TOKENS = "\u{f04a0}";
+// 纯文本用希腊字母 Σ：数学求和号 ∑ 在多数字体里比数字高，排在芯片里突兀。
+// 不留空：只剩数字时看不出是 token 总数。
+export const FOOTER_PLAIN_ICON_TOKENS = "Σ";
+
+export function footerGlyphs(nerdIcons: boolean): {
+	git: string;
+	cache: string;
+	mcp: string;
+	tokens: string;
+} {
 	return nerdIcons
-		? { git: FOOTER_NERD_ICON_GIT, cache: FOOTER_NERD_ICON_CACHE, mcp: FOOTER_NERD_ICON_MCP }
-		: { git: "", cache: "", mcp: "" };
+		? {
+				git: FOOTER_NERD_ICON_GIT,
+				cache: FOOTER_NERD_ICON_CACHE,
+				mcp: FOOTER_NERD_ICON_MCP,
+				tokens: FOOTER_NERD_ICON_TOKENS,
+			}
+		: { git: "", cache: "", mcp: "", tokens: FOOTER_PLAIN_ICON_TOKENS };
 }
 
 /**
@@ -232,7 +349,8 @@ export function refreshFooterGitStats(): void {
 let refreshCurrentUsage: (() => void) | undefined;
 let refreshCurrentMcpChip: (() => void) | undefined;
 /** 工具/命令列表在 pi API 上，而 footer 工厂只拿得到 ctx，加载时记下来。 */
-let extensionApi: Pick<ExtensionAPI, "getAllTools" | "getCommands"> | undefined;
+let extensionApi: Pick<ExtensionAPI, "getAllTools" | "getCommands" | "getSettings"> | undefined;
+const cachedCompactionLimit = createCompactionLimitCache(() => extensionApi?.getSettings?.());
 
 const createCustomFooterFactory =
 	(ctx: ExtensionContext) => (tui: any, theme: any, footerData: any) => {
@@ -358,8 +476,6 @@ const createCustomFooterFactory =
 			tui.requestRender();
 		});
 
-		const fmt = formatTokenCount;
-
 		// ---- pi-cc-status 风格：上下文条形图 ----
 		const BAR_WIDTH = 10;
 		const BAR_WARNING = 80; // >= 80% 转 warning 色
@@ -385,25 +501,73 @@ const createCustomFooterFactory =
 			return 0;
 		};
 
-		const render = (width: number): string[] => {
+		// 三个会话统计每帧重算会全量遍历 session，长会话把 pi 钉在 100% CPU（issue #80）。
+		// leaf/model/thinking 任一变化立即重算；不变时 1s TTL，流式期间每秒刷新一次。
+		const SESSION_STATS_TTL_MS = 1_000;
+		let statsMemoKey = "";
+		let statsMemoAt = 0;
+		let statsMemo:
+			| {
+					contextUsage: ReturnType<typeof ctx.getContextUsage>;
+					cost: number;
+					tokens: number;
+					cachePct: number;
+			  }
+			| undefined;
+		const sessionStats = () => {
 			const model = ctx.model;
-			const contextUsage = ctx.getContextUsage();
-			const contextWindow = contextUsage?.contextWindow ?? model?.contextWindow ?? 0;
-			const percent = contextUsage?.percent;
-
+			const key = `${ctx.sessionManager.getLeafId() ?? ""}|${model?.provider}/${model?.id}|${ctx.thinkingLevel ?? ""}`;
+			if (
+				statsMemo &&
+				key === statsMemoKey &&
+				performance.now() - statsMemoAt < SESSION_STATS_TTL_MS
+			) {
+				return statsMemo;
+			}
 			let cost = 0;
+			let tokens = 0;
 			for (const entry of ctx.sessionManager.getEntries()) {
 				if (entry.type === "message") {
 					const m = entry.message;
 					if (m.role === "assistant") cost += m.usage?.cost?.total || 0;
 					else if (m.role === "toolResult" && m.usage) cost += m.usage.cost?.total || 0;
 				} else if (
-					(entry.type === "branch_summary" || entry.type === "compaction") &&
+					(entry.type === "branch_summary" ||
+						entry.type === "compaction" ||
+						entry.type === "usage") &&
 					entry.usage
 				) {
 					cost += entry.usage.cost?.total || 0;
 				}
+				tokens += sessionEntryTokens(entry);
 			}
+			statsMemo = {
+				contextUsage: ctx.getContextUsage(),
+				cost,
+				tokens,
+				cachePct: getCachePct(),
+			};
+			statsMemoKey = key;
+			statsMemoAt = performance.now();
+			return statsMemo;
+		};
+
+		const render = (width: number): string[] => {
+			const model = ctx.model;
+			const { contextUsage, cost, tokens, cachePct } = sessionStats();
+			const contextWindow = contextUsage?.contextWindow ?? model?.contextWindow ?? 0;
+			const contextFigures = contextChipFigures(
+				{
+					tokens: contextUsage?.tokens ?? null,
+					contextWindow,
+					percent: contextUsage?.percent ?? null,
+				},
+				config.footerContextLimit === "window"
+					? undefined
+					: cachedCompactionLimit(contextWindow, model),
+				config.footerContextLimit,
+			);
+			const percent = contextFigures.percent;
 
 			// cwd 默认只显示最底层路径（根目录时回退完整路径）
 			const cwdLabel = ctx.cwd.split(/[\\/]/).filter(Boolean).pop() || ctx.cwd;
@@ -430,7 +594,6 @@ const createCustomFooterFactory =
 			const dimPlugin = (text: string) => colorUsageChip(theme, text);
 
 			const pctLabel = percent === null || percent === undefined ? "?" : `${Math.floor(percent)}%`;
-			const cachePct = getCachePct();
 			const glyphs = footerGlyphs(config.footerNerdIcons);
 			const cacheLabel =
 				cachePct > 0 ? `${glyphs.cache ? `${glyphs.cache} ` : ""}${Math.floor(cachePct)}%` : "";
@@ -448,6 +611,9 @@ const createCustomFooterFactory =
 					: "";
 			const costChip = costLabel
 				? theme.fg("dim", costLabel) + (usingSubscription ? theme.fg("warning", " sub") : "")
+				: "";
+			const tokensLabel = config.footerSessionTokens
+				? formatSessionTokenTotal(tokens, footerGlyphs(config.footerNerdIcons).tokens)
 				: "";
 
 			const gitColor = theme.getThinkingBorderColor("medium");
@@ -481,11 +647,12 @@ const createCustomFooterFactory =
 				],
 				[
 					FOOTER_CONTEXT_KEY,
-					barGauge(percent ?? 0) + theme.fg("dim", ` ${pctLabel}/${fmt(contextWindow)}`),
+					barGauge(percent ?? 0) + theme.fg("dim", ` ${pctLabel}/${contextFigures.limitLabel}`),
 				],
 				[FOOTER_CACHE_KEY, cacheLabel ? theme.fg("dim", cacheLabel) : ""],
 				[FOOTER_RATE_KEY, rateLabel ? theme.fg("dim", rateLabel) : ""],
 				[FOOTER_COST_KEY, costChip],
+				[FOOTER_TOKENS_KEY, tokensLabel ? theme.fg("dim", tokensLabel) : ""],
 				[FOOTER_CWD_KEY, place],
 				[FOOTER_GIT_KEY, gitChip],
 			]);

@@ -7,9 +7,12 @@
  * 与 `editDiffCollapsedLines` / `writeDiffCollapsedLines` / `expandedPreviewMaxLines`。
  * Agent/Task 族：调用只进摘要计数，tool 卡始终折叠（避免 pending→完成高度闪动）。
  * edit/write 与 ask_user_question 留在外层：不进摘要计数，折叠态也单独成行。
+ * 外层行一旦在消息里出现，当前回合就地完结（不计静默期），后续消息另起回合：
+ * 摘要行因此只折叠连续的一段工具调用。收尾后本回合的外层行排在摘要行之下，
+ * 摘要行覆盖的是它们之前的工具段；回合还在跑时它们留在原位，摘要行钉在可写底缘。
  * 用户消息是回合的硬边界：steer 消息插进回合中间、或上一回合没正文就收尾时，回合
- * 就地收口、后续消息另起一回合，区间里的用户消息不会被当成外来行挪走（摘要行、
- * 展开面板因此留在自己回合的位置上）。
+ * 就地收口、后续消息另起一回合。custom 通知/summary 类组件既不是成员也不算外来行，
+ * 原地留在两段之间，不打断统计也不被挪位。
  * 底部 Agents/Tasks 面板由 pi-subagents/pi-tasks 独立 widget 负责，不经 tool 卡外置。
  *
  * live 围观态（回合进行中 / 收尾静默期）：正文跟折叠态同形；摘要行与单一槽位卡
@@ -30,6 +33,7 @@
  */
 import {
 	AssistantMessageComponent,
+	CustomMessageComponent,
 	SkillInvocationMessageComponent,
 	ToolExecutionComponent,
 	UserMessageComponent,
@@ -43,7 +47,7 @@ import { toolLoadingIcon } from "../utils/tool-loading-icon.ts";
 import { sanitizeToolResultText } from "../utils/tool-result-sanitize.ts";
 import { refreshTranscriptComponent } from "./transcript-refresh.ts";
 import { getMessageDisplayTheme } from "./tool/message-display.ts";
-import { showMoreHintText } from "./tool/names.ts";
+import { isToolTuiFullscreen, showMoreHintText } from "./tool/names.ts";
 import {
 	countEditDiffStats,
 	countWriteDiffStats,
@@ -56,12 +60,23 @@ import { isToolCallHovered } from "./mouse/hover.ts";
 import { getToolMouseTui } from "./mouse/scroll.ts";
 import { expandedBodyComponent, insetComponent } from "./tool/result.ts";
 import { isLiveToolCall, scheduleAnimation } from "./tool/tool-state.ts";
+import { isTranscriptComponent } from "./transcript-scope.ts";
+
+const COMPACT_ROUND_TAIL_KEY = Symbol.for("ccstyle.compactRoundTail");
+
+/** compact 挂进对话区的回合尾行（摘要行与槽位卡），浏览层跳过它。 */
+export function isCompactRoundTail(value: unknown): boolean {
+	return Boolean(value && typeof value === "object" && (value as any)[COMPACT_ROUND_TAIL_KEY]);
+}
 import { renderExpandedToolResult } from "./tool/tool-io.ts";
-import { paddedBackgroundRow } from "./tool/grouping.ts";
+import { imageBackgroundRow, paddedBackgroundRow } from "./tool/grouping.ts";
 import { styleChangeCounts } from "./tool/ccstyle-tool.ts";
 import { formatDisplayPath } from "./tool/names.ts";
 import {
+	contentRowRange,
 	hasVisibleText,
+	imageBlockRows,
+	type ImageRowKind,
 	removeStyledRange,
 	stripBackgroundAnsi,
 	stripTerminalSequencesPreservingLayout,
@@ -369,7 +384,7 @@ function editWriteExpandedCard(theme: any, component: any): any {
 /** compact 展开面板：外卡片保持展开卡背景；展开的 thinking 另包一层更深的
  *  内卡（自身 Box 背景与外卡同色，不区分会糊在一起），工具卡直接铺在外卡背景上。
  *  每个子卡前面补 1 行分隔（上一条已经是空行时不再补），子卡自带的首尾空行会被裁掉，
- *  避免与外卡/内卡 padding 叠出双空行。
+ *  避免与外卡/内卡 padding 叠出双空行（内联图片的占位行不裁，见 contentRowRange）。
  *  hits：子卡的行区间与命中目标（thinking 命中自身，工具命中 tool 组件），
  *  供展开后点击 hint。未开启 toolHits 时不映射工具，点击仍归外层面板。
  *  live=true：live 槽位用，不铺底色也不留上下空行，首行紧跟 `↳`、其余行缩进对齐
@@ -385,6 +400,9 @@ function layoutExpandedToolCard(
 ): { lines: string[]; hits: Array<{ child: any; start: number; end: number }> } {
 	const slot = aggregateToolCardBgSlot(children.map((child) => child?.__ccTool).filter(Boolean));
 	const toolBgAnsi = darkenBgAnsi(theme, slot);
+	// 展开面板外卡底色随组内工具状态聚合（与 default 模式分组卡同口径）：
+	// 有一个失败用失败底色、没有失败但有进行中用进行中底色、全成功用成功底色。
+	const outerSlot = slot;
 	/** live 每行前面的标记宽度（首行 `↳ `，其余对齐空格）。 */
 	const markerWidth = live ? 2 : 0;
 	const innerWidth = Math.max(0, width - 2 - markerWidth);
@@ -394,12 +412,23 @@ function layoutExpandedToolCard(
 	let lastBlank = false;
 	/** live 首行被吃掉的前导缩进：续行同步左移同样格数，保持块内相对对齐。 */
 	let liveLead = 0;
-	const pushRow = (raw: string) => {
+	const pushRow = (raw: string, imageKind?: ImageRowKind) => {
+		// 内联图片：live 槽位不铺底色，锚点行只补 `↳`、占位行保持零宽；
+		// 面板里按全屏/主屏渲染器决定能否给图片行铺底色（见 imageBackgroundRow）。
+		if (imageKind) {
+			if (live) lines.push(imageKind === "filler" ? "" : `${theme.fg("muted", "↳")} ${raw}`);
+			else {
+				// 与普通行同口径：剥掉 1 格 lead，由底色行补回的 1 格左边距代替。
+				const line = raw.replace(/^((?:\x1b\[[0-?]*[ -/]*[@-~])*) /, "$1");
+				lines.push(imageBackgroundRow(theme, outerSlot, line, imageKind, width));
+			}
+			return;
+		}
 		if (!live) {
 			// 面板 pad 1 是唯一左边距：剥掉子行 collapsed 态自带的 1 格 lead，
 			// 否则标题行偏到 2、↳ 行偏到 4，左右不再对称。
 			const line = raw.replace(/^((?:\x1b\[[0-?]*[ -/]*[@-~])*) /, "$1");
-			lines.push(paddedBackgroundRow(theme, slot, line, width));
+			lines.push(paddedBackgroundRow(theme, outerSlot, line, width));
 			return;
 		}
 		// 槽位里不重复展开入口（见 SLOT_HINT_PATTERNS）。
@@ -420,27 +449,20 @@ function layoutExpandedToolCard(
 	};
 	const pushBlank = () => {
 		if (live || lastBlank) return;
-		lines.push(paddedBackgroundRow(theme, slot, "", width));
+		lines.push(paddedBackgroundRow(theme, outerSlot, "", width));
 		lastBlank = true;
 	};
 	for (let childIndex = 0; childIndex < children.length; childIndex++) {
 		const child = children[childIndex];
 		const painted = paints?.[childIndex];
 		const childLines = Array.isArray(painted) ? painted : child.render(innerWidth);
-		// live 不留空行、也不叠深色内卡：槽位没有边框。
 		const innerCard = !live && isThinkingPreview(child) && child.expanded === true;
-		let first = -1;
-		let last = -1;
-		for (let i = 0; i < childLines.length; i++) {
-			if (hasVisibleText(childLines[i])) {
-				if (first < 0) first = i;
-				last = i;
-			}
-		}
+		// 内联图片按 placement 把范围撑开：锚点前后的空行是图片占的位置，不能当首尾空行裁。
+		const { first, last } = contentRowRange(childLines);
 		if (first < 0) {
 			if (live) continue;
 			for (const line of childLines) {
-				lines.push(paddedBackgroundRow(theme, slot, line, width));
+				lines.push(paddedBackgroundRow(theme, outerSlot, line, width));
 				lastBlank = !hasVisibleText(line);
 			}
 			continue;
@@ -448,12 +470,14 @@ function layoutExpandedToolCard(
 		if (!innerCard) pushBlank();
 		const rangeStart = lines.length;
 		// 展开的 thinking 走深色内卡（上下各 1 行 padding），工具卡直接铺在外卡上。
-		const paintRow = innerCard
-			? (line: string) => lines.push(toolCardBgRow(theme, slot, toolBgAnsi, line, width))
-			: pushRow;
-		if (innerCard) paintRow("");
-		for (let i = first; i <= last; i++) paintRow(childLines[i]);
-		if (innerCard) paintRow("");
+		const imageKinds = innerCard ? undefined : imageBlockRows(childLines);
+		const paintChild = (line: string, index?: number) =>
+			innerCard
+				? lines.push(toolCardBgRow(theme, slot, toolBgAnsi, line, width))
+				: pushRow(line, index === undefined ? undefined : imageKinds?.get(index));
+		if (innerCard) paintChild("");
+		for (let i = first; i <= last; i++) paintChild(childLines[i], i);
+		if (innerCard) paintChild("");
 		// 内卡的下 padding 不能当分隔：后面的子卡要再留 1 行外卡空行。
 		lastBlank = false;
 		// thinking 命中自身；工具在展开卡内需要能二次展开时才映射回 tool 组件。
@@ -495,6 +519,8 @@ function compactRoundCard(
 				theme: unknown;
 				/** 背景槽位也是面板行的输入：改配置后不能复用旧底色的整卡。 */
 				bgSlot: string;
+				/** 全屏与主屏的图片行输出不同（见 imageBackgroundRow）。 */
+				fullscreen: boolean;
 				paints: unknown[];
 				lines: string[];
 				hits: Array<{ child: any; start: number; end: number }>;
@@ -502,6 +528,7 @@ function compactRoundCard(
 		| undefined;
 	const layout = (width: number) => {
 		const theme = themeOf();
+		// 与 default 模式分组卡同口径：外卡底色随组内工具聚合，子卡状态变了要重绘。
 		const bgSlot = aggregateToolCardBgSlot(
 			children.map((child) => child?.__ccTool).filter(Boolean),
 		);
@@ -515,6 +542,7 @@ function compactRoundCard(
 			paint.width === width &&
 			paint.theme === theme &&
 			paint.bgSlot === bgSlot &&
+			paint.fullscreen === isToolTuiFullscreen() &&
 			paint.paints.length === paints.length &&
 			paint.paints.every((item, index) => item === paints[index])
 		) {
@@ -525,6 +553,7 @@ function compactRoundCard(
 			width,
 			theme,
 			bgSlot,
+			fullscreen: isToolTuiFullscreen(),
 			paints,
 			lines: laid.lines,
 			hits: laid.hits,
@@ -597,16 +626,20 @@ export type CompactModeHooks = {
 	/** 重新渲染包含指定 toolCallId 的 assistant 消息（思考收尾时刷新）。 */
 	refreshToolCallMessage(toolCallId: string | undefined): void;
 	/**
-	 * 收尾 resume 重放留下的活动回合。重放是同步的，回合之间靠下一条消息收口，
-	 * 只有最后一条没有后续消息，会停在 Running。
+	 * 会话已空闲时收尾末尾回合。回放/切换样式/重载重建之后，末尾那条消息
+	 * 后面没有消息来收口；活性只问会话，不从消息形状推断。
 	 */
-	settleReplayedRound(): void;
+	settleIdleRound(): void;
+	/** agent 这轮跑完：收尾仍在 live 的末尾回合，别让它一直挂着 Running。 */
+	settleFinishedRound(): void;
 	shutdown(): void;
 };
 
 type CompactModeInstallDeps = {
 	query?: CompactThinkingQuery;
 	writeMetadata: WriteExecutionMetadataStore;
+	/** 会话是否空闲；测试注入用，正式路径取 ctx.isIdle。 */
+	isIdle?: () => boolean;
 };
 
 type CompactModePatch = {
@@ -1051,6 +1084,14 @@ function compactStopStatusLine(status: string, pad = 0): any {
 /** 展开入口的动作词：我们的 `click to show more`、pi 的 `<key> to expand`（键名可能取不到）。 */
 const EXPAND_ACTION = String.raw`(?:click to show more|(?:[\w/+]+\s+)?to (?:show more|expand))`;
 
+/**
+ * 展开入口只挂在行尾：正则只看行尾这一段，单行代价与行长无关。
+ * 图片负载（kitty 图形数据的 Base64）一行可达数百 KB，整行过正则会拖住渲染帧。
+ */
+const SLOT_HINT_WINDOW = 200;
+/** 窗口里出现这些词才可能有展开入口，其余行（负载、代码）直接放过正则。 */
+const SLOT_HINT_MARKERS = ["to expand", "to show more"];
+
 const SLOT_HINT_PATTERNS: RegExp[] = [
 	// 卡在括号里：`(9 more lines, click to show more)` / `(195 earlier lines, ctrl+o to expand)`，
 	// 只去掉动作词，收尾括号与计数保留。
@@ -1060,13 +1101,18 @@ const SLOT_HINT_PATTERNS: RegExp[] = [
 	new RegExp(String.raw`\s*(?:[•·]\s*)?${EXPAND_ACTION}\s*$`),
 ];
 
-function stripSlotHint(line: string): string {
-	const plain = stripTerminalSequencesPreservingLayout(line);
+/** 导出供单测：窗口边界与键名长度是性能与裁剪行为的关键，需要逐条钉住。 */
+export function stripSlotHint(line: string): string {
+	// 切点可能落在转义序列中间，残片只当作窗口头部文本；两个模式都锚在行尾，不受影响。
+	const head = line.slice(0, Math.max(0, line.length - SLOT_HINT_WINDOW));
+	const tail = line.slice(head.length);
+	const plain = stripTerminalSequencesPreservingLayout(tail);
+	if (!SLOT_HINT_MARKERS.some((marker) => plain.includes(marker))) return line;
 	for (const re of SLOT_HINT_PATTERNS) {
 		const match = re.exec(plain);
 		if (!match) continue;
 		// 删除区间而非截断后拼纯文本：收尾括号留在原样式里（dim），不会掉回默认前景色。
-		return removeStyledRange(line, match.index, match.index + match[0].length);
+		return head + removeStyledRange(tail, match.index, match.index + match[0].length);
 	}
 	return line;
 }
@@ -1077,7 +1123,12 @@ function compactLiveSlot(card: any, pad = 0): any {
 	return {
 		render(width: number): string[] {
 			const indent = " ".repeat(Math.max(0, pad));
-			return card.render(innerOf(width)).map((line: string) => `${indent}${line}`);
+			const lines = card.render(innerOf(width));
+			const images = imageBlockRows(lines);
+			// 图片占位行必须零宽：补上缩进空格，pi-tui 就认不出整块图片了。
+			return lines.map((line: string, index: number) =>
+				images.get(index) === "filler" ? "" : `${indent}${line}`,
+			);
 		},
 		childAtRow(localRow: number, width: number) {
 			return card.childAtRow?.(localRow, innerOf(width)) ?? null;
@@ -1193,6 +1244,8 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 		liveSlotToolIds: Set<string>;
 		/** 收尾后的静默期截止时间戳；期间仍按围观态渲染，到点才收拢。 */
 		settleUntil?: number;
+		/** 已请求收尾但回合还有活干（消息仍在流式、工具还在跑）：活干完再兑现。 */
+		endRequest?: { endTimestamp?: number };
 		/** 消息已有 toolCall、工具组件还没到：等它一 updateDisplay 就重画槽位。 */
 		pendingLiveTool?: boolean;
 		foldTimer?: ReturnType<typeof setTimeout>;
@@ -1214,7 +1267,30 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 	const liveSlotToolIds = new Set<string>();
 	const pendingFoldRounds = new Set<CompactRound>();
 	let uiRef: { requestRender?: (force?: boolean) => void } | undefined;
+	let idleRef: (() => boolean) | undefined = deps.isIdle;
 	let roundTickTimer: ReturnType<typeof setInterval> | undefined;
+
+	/** 本进程见过的回合：活动回合、本次 pass 建起的、收尾静默期的、还挂着尾行的。 */
+	const allRounds = (): CompactRound[] => {
+		const rounds = new Set<CompactRound>();
+		if (activeRound) rounds.add(activeRound);
+		for (const round of liveRounds) rounds.add(round);
+		for (const round of pendingFoldRounds) rounds.add(round);
+		for (const tail of mountedTails) {
+			const round = tail.round as CompactRound | undefined;
+			if (round) rounds.add(round);
+		}
+		return [...rounds];
+	};
+
+	/** 会话是否空闲：回合活性的事实来源，取不到就当没空闲（宁可保留 Running）。 */
+	const sessionIdle = (): boolean => {
+		try {
+			return idleRef?.() === true;
+		} catch {
+			return false;
+		}
+	};
 
 	const roundWallMs = (round: CompactRound): number => {
 		const end = round.active ? Date.now() : (round.endedAt ?? Date.now());
@@ -1235,14 +1311,23 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 		roundTickTimer = undefined;
 	};
 
+	/** 还有回合要盯就得继续 tick：活动回合的时长要跳，挂起的收尾请求要等活干完。 */
+	const roundTickNeeded = (): boolean => {
+		for (const round of allRounds()) {
+			if (round.active || round.endRequest !== undefined) return true;
+		}
+		return false;
+	};
+
 	// 自备 tick：getter 在 render 重算挂钟；兼驱动 Running 扫光（setCompactSummaryActive）。
 	const ensureRoundTick = (): void => {
 		if (roundTickTimer) return;
 		roundTickTimer = setInterval(() => {
-			if (!patch.active || !activeRound?.active) {
+			if (!patch.active || !roundTickNeeded()) {
 				stopRoundTick();
 				return;
 			}
+			for (const round of allRounds()) retryDeferredFinalize(round);
 			settleStrandedRounds();
 			try {
 				// 非 force：保留 fullscreen 布局缓存和差分绘制。
@@ -1274,9 +1359,15 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 		value <= Date.now() + 60_000;
 
 	/** 结束回合活动态；不做任何重绘。更晚的消息 timestamp 用来保住回放时长；
-	 * 同一条消息的 timestamp 不动，活回合改用本进程挂钟，避免把历史 timestamp 收到「现在」。 */
-	const finalizeRound = (round: CompactRound, endTimestamp?: number): void => {
+	 * 同一条消息的 timestamp 不动，活回合改用本进程挂钟，避免把历史 timestamp 收到「现在」。
+	 * 回合还有活干时只记下收尾请求：提前翻成 Ran for 会把仍在跑的工具报成已结束。 */
+	const finalizeRound = (round: CompactRound, endTimestamp?: number): boolean => {
 		clearFoldTimer(round);
+		if (roundHasLiveWork(round)) {
+			round.endRequest ??= { endTimestamp };
+			return false;
+		}
+		round.endRequest = undefined;
 		round.active = false;
 		if (round.endedAt === undefined) {
 			let fallback = 0;
@@ -1293,22 +1384,26 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 		}
 		if (activeRound === round) {
 			activeRound = undefined;
-			deps.query?.setCompactSummaryActive?.(false);
-			stopRoundTick();
+			// 还有回合在跑（另一个活动回合或挂起的收尾）：扫光与 tick 不能跟着一起停。
+			const stillLive = roundTickNeeded();
+			deps.query?.setCompactSummaryActive?.(stillLive);
+			if (!stillLive) stopRoundTick();
 		}
+		return true;
 	};
 
 	/**
 	 * 结束回合活动态；render=true 时走静默期，延迟 FOLD_SETTLE_MS 再收拢。
 	 * 分组语义不受影响：activeRound 立即让位，新消息不会被并进已收尾的回合。
+	 * 还有活干时整段跳过：回合保持 live，等活干完再收尾。
 	 */
 	const endRound = (round: CompactRound, render = false, endTimestamp?: number): void => {
-		if (!render || !round.active) {
-			finalizeRound(round, endTimestamp);
+		const wasActive = round.active;
+		if (!finalizeRound(round, endTimestamp)) return;
+		if (!render || !wasActive) {
 			if (render) renderRound(round);
 			return;
 		}
-		finalizeRound(round, endTimestamp);
 		if (round.foldTimer !== undefined) return;
 		round.settleUntil = Date.now() + FOLD_SETTLE_MS;
 		pendingFoldRounds.add(round);
@@ -1318,6 +1413,29 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 			pendingFoldRounds.delete(round);
 			renderRound(round);
 		}, FOLD_SETTLE_MS);
+	};
+
+	/**
+	 * 兑现挂起的收尾请求：活干完了当场收尾并重绘，摘要行从 Running 翻成 Ran for。
+	 * 挂在工具收尾与 tick 上，不另建定时器。
+	 */
+	const retryDeferredFinalize = (round: CompactRound): boolean => {
+		const request = round.endRequest;
+		if (!request || roundHasLiveWork(round)) return false;
+		endRound(round, true, request.endTimestamp);
+		renderRound(round);
+		return true;
+	};
+
+	/**
+	 * 外层行（edit/write/ask）切出的段落封口：跳过静默期直接定稿。
+	 * 静默期是为"正文 token 先于 toolCall 到达"的双重转场准备的；外层边界
+	 * 出现时摘要段内容已完整，立即收拢让 Ran for 当场落位，槽位卡一并撤走。
+	 * 本回合还有工具在跑时只挂起收尾：摘要行继续 Running，活干完再定稿。
+	 */
+	const sealRound = (round: CompactRound, endTimestamp?: number): void => {
+		finalizeRound(round, endTimestamp);
+		renderRound(round);
 	};
 
 	/** 新回合接替时立即收掉还在静默期的回合，把两次转场并成一次。 */
@@ -1391,6 +1509,31 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 	};
 
 	/**
+	 * 回合还有活干：成员消息仍在流式，或本回合的工具还没拿到最终结果。
+	 * 收尾要么按事实等活干完，要么摘要行就会把仍在跑的工具报成 Ran for。
+	 * pendingLiveTool 是「toolCall 已写进消息、组件还没挂上」的空窗：流停了也要等它合上。
+	 * 只在 renderRoundLive 里按缺组件重算；空闲回放不会再补组件，不因此停在 Running。
+	 */
+	const roundHasLiveWork = (round: CompactRound): boolean => {
+		if (round.pendingLiveTool && !sessionIdle()) return true;
+		for (const component of round.messages.keys()) {
+			if (component?.isStreaming === true) return true;
+		}
+		const ids = roundToolCallIds(round);
+		if (ids.size === 0) return false;
+		for (const tool of trackedToolComponents) {
+			const id = tool?.toolCallId;
+			if (typeof id !== "string" || !ids.has(id)) continue;
+			if (isRunningTool(tool)) return true;
+			// 组件已挂上、还没 markExecutionStarted：声明期 id 仍在等派发。
+			if (!sessionIdle() && isLiveToolCall(id) && (!tool.result || tool.isPartial === true)) {
+				return true;
+			}
+		}
+		return false;
+	};
+
+	/**
 	 * 摘要行有东西可汇总才挂：普通工具（edit/write/ask 之外）或非空思考。
 	 * 只剩外层卡的回合不挂——那些卡各自能展开，空摘要点开只会跳位。
 	 */
@@ -1461,6 +1604,13 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 		value instanceof UserMessageComponent || value instanceof SkillInvocationMessageComponent;
 
 	/**
+	 * 回合内的透明行：custom 通知（系统提示、extension 注入）既不是成员也不算外来行。
+	 * 它落在两个成员之间时原地保留——不打断统计、不被搬到摘要行下方。
+	 * 硬边界仍只有用户消息；summary/compaction 块由各自的 message 边界收口。
+	 */
+	const isTransparentComponent = (value: any): boolean => value instanceof CustomMessageComponent;
+
+	/**
 	 * 新组件与回合已有成员之间是否隔着一条用户消息。隔着就说明这是下一回合的内容：
 	 * steer 消息插进了回合中间，或上一回合没有正文就收尾、用户又问了新问题。
 	 * 组件还没挂进容器时判断不了，按不隔开处理（会话重放的 refresh 会再求值一次）。
@@ -1514,6 +1664,7 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 		}
 		const tail: MountedRoundTail = { host: undefined, container: undefined, parts: [], round };
 		const host: any = {
+			[COMPACT_ROUND_TAIL_KEY]: true,
 			outputPad: Number(round.anchor?.outputPad) || 0,
 			children: [],
 			render: (width: number) => tail.parts.flatMap((part: any) => part?.render?.(width) ?? []),
@@ -1557,6 +1708,12 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 		return tail;
 	};
 
+	/** 它们排在摘要行之下；定位时不把它们当摘要行之前的成员。 */
+	const isOuterToolRow = (ids: Set<string>, value: any): boolean =>
+		typeof value?.toolCallId === "string" &&
+		ids.has(value.toolCallId) &&
+		OUTER_TOOLS.has(String(value.toolName ?? ""));
+
 	/**
 	 * 尾行归位。目标位：活回合（运行中/收尾静默期）且未展开 → 容器最末，
 	 * 计数行钉在 transcript 可写底缘，运行中到达的提示行/custom 条目只能落在
@@ -1576,22 +1733,33 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 		if (!container || !Array.isArray(container.children)) return;
 		tail.container = container;
 		const children = container.children as any[];
+		const ids = roundToolCallIds(round);
+		const live = roundLive(round);
 		const isMember = roundMemberMatcher(round);
+		// 收尾后，本回合的外露行（edit/write/ask）一律排到摘要行之下；
+		// 回合还在跑时它们留在原位，摘要行才能钉在可写底缘。
+		const staysAbove = (value: any): boolean =>
+			isMember(value) && (!isOuterToolRow(ids, value) || live);
 		const current = children.indexOf(tail.host);
 		// 摘尾行前先定目标位，已在位就整段跳过。
 		let last = -1;
 		for (let i = 0; i < children.length; i++) {
-			if (children[i] === tail.host || !isMember(children[i])) continue;
+			if (children[i] === tail.host || !staysAbove(children[i])) continue;
 			last = i;
 		}
-		const pinToEnd = roundLive(round) && round.anchor?.expanded !== true;
+		// 外露行压在摘要行上方时仍要重排：尾行就算在目标位上也得让位。
+		const outerAbove =
+			!live &&
+			current > 0 &&
+			children.some((value: any, index: number) => index < current && isOuterToolRow(ids, value));
+		const pinToEnd = live && round.anchor?.expanded !== true;
 		const desired = pinToEnd || last < 0 ? children.length - 1 : last + 1;
-		if (current === desired) return;
+		if (current === desired && !outerAbove) return;
 		if (current >= 0) children.splice(current, 1);
 		let first = -1;
 		last = -1;
 		for (let i = 0; i < children.length; i++) {
-			if (!isMember(children[i])) continue;
+			if (!staysAbove(children[i])) continue;
 			if (first < 0) first = i;
 			last = i;
 		}
@@ -1599,7 +1767,14 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 		const intruders: any[] = [];
 		for (let i = last - 1; i > first; i--) {
 			// 用户消息永远留在原地：挪走会把别人的消息挪到用户消息下面去。
-			if (isMember(children[i]) || isUserMessageComponent(children[i])) continue;
+			// custom 通知同理：它是回合内的透明行，不被统计也不挪位。
+			if (
+				staysAbove(children[i]) ||
+				isUserMessageComponent(children[i]) ||
+				isTransparentComponent(children[i])
+			) {
+				continue;
+			}
 			intruders.unshift(children.splice(i, 1)[0]);
 		}
 		if (lastMember) last = children.indexOf(lastMember);
@@ -1629,8 +1804,10 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 	 */
 	const syncTailForTool = (toolCallId: string): void => {
 		if (!toolCallId) return;
-		for (const round of [activeRound, ...pendingFoldRounds]) {
-			if (!round || !roundToolCallIds(round).has(toolCallId)) continue;
+		for (const round of allRounds()) {
+			if (!roundToolCallIds(round).has(toolCallId)) continue;
+			// 工具收尾后活干完了：挂起的收尾请求当场兑现，摘要行立刻翻成 Ran for。
+			if (retryDeferredFinalize(round)) return;
 			// 槽位是在消息更新时画的，当时工具组件还不存在：组件到了就补上。
 			// 参数流式更新也走这里，槽位卡跟着换内容。
 			if (round.pendingLiveTool || roundLive(round)) renderRound(round);
@@ -1759,22 +1936,24 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 
 		const thinkingKids: any[] = [];
 		for (const [component, message] of round.messages) {
-			if (component !== previewComponent) {
+			if (component === previewComponent) {
+				passThroughAssistant(component, message);
+				const kids = Array.isArray(component.contentContainer?.children)
+					? [...component.contentContainer.children]
+					: [];
 				component.contentContainer?.clear?.();
-				continue;
+				// 只摘思考预览块进槽位；已收尾的思考回收进摘要行。
+				for (const kid of kids) {
+					if (typeof kid?.setHintHovered === "function") thinkingKids.push(kid);
+				}
 			}
-			passThroughAssistant(component, message);
-			const kids = Array.isArray(component.contentContainer?.children)
-				? [...component.contentContainer.children]
-				: [];
-			component.contentContainer?.clear?.();
-			// 只摘思考预览块进槽位；已收尾的思考回收进摘要行。
-			for (const kid of kids) {
-				if (typeof kid?.setHintHovered === "function") thinkingKids.push(kid);
-			}
+			// text 在各消息自己的位置渲染，不随回合折叠态；非 anchor 成员的
+			// 中止/错误状态仍汇总在 anchor 外层，不在成员处重复成行。
+			renderAssistantWithoutThinking(
+				component,
+				component === round.anchor ? message : { ...message, stopReason: "stop" },
+			);
 		}
-		// 正文照折叠态渲染（不含 thinking）：live 与收尾后同形，收尾只剩槽位卡消失。
-		renderAssistantWithoutThinking(round.anchor, round.messages.get(round.anchor));
 
 		const toolsById = new Map<string, any>();
 		for (const tool of trackedToolComponents) {
@@ -1900,10 +2079,14 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 			// 否则消息内容里的 thinking（[thinking, text, toolCall]）会盖到文本上面。
 			const anchorChildren: any[] = [];
 			let cardItems: Array<{ child?: any; tool?: any }> = [];
-			const flushPanel = () => {
+			// 纯 spacer 串拆不开面板，还给它所在消息的组件（通常是上一个
+			// text 块的前导空行）。
+			const flushPanel = (spacerOwner: any = round.anchor) => {
 				if (cardItems.length === 0) return;
 				if (cardItems.every((item) => !item.tool && isSpacerComponent(item.child))) {
-					for (const item of cardItems) anchorChildren.push(item.child);
+					for (const item of cardItems) {
+						spacerOwner?.contentContainer?.addChild?.(item.child);
+					}
 				} else {
 					// 面板上沿留 1 行卡外空行：面板底色与 userMessage 同色，
 					// 贴在一起会看成一个块；卡内顶部再加 1 行 padding 保持上下对称。
@@ -1920,13 +2103,15 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 				}
 				cardItems = [];
 			};
-			const takeChild = (child: any, outside: boolean) => {
+			// outside 的块（text 及其前导空行）留在各自组件上原位渲染：展开态下
+			// 助手文本不跨消息搬家；它不切断面板——cardItems 跨消息延续，回合的
+			// thinking/工具统一汇成末尾的一张共享面板，混排 text 不再把卡撕成几段。
+			const takeChild = (component: any, child: any, outside: boolean) => {
 				if (!outside) {
 					cardItems.push({ child });
 					return;
 				}
-				flushPanel();
-				anchorChildren.push(child);
+				component.contentContainer?.addChild?.(child);
 			};
 			const placedToolIds = new Set<string>();
 			const placeTool = (id: string, fallbackName?: string) => {
@@ -1972,11 +2157,11 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 					}
 				}
 				while (cursor.i < kids.length) local.push({ outside: false, child: kids[cursor.i++] });
-				for (const entry of local) if (entry.outside) takeChild(entry.child, true);
+				for (const entry of local) if (entry.outside) takeChild(component, entry.child, true);
 				for (const entry of local) {
 					if (entry.outside) continue;
 					if (entry.toolId) placeTool(entry.toolId, entry.toolName);
-					else takeChild(entry.child, false);
+					else takeChild(component, entry.child, false);
 				}
 			}
 			for (const message of round.detachedMessages) {
@@ -2001,15 +2186,10 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 					!explicitRoundToolIds.has(String(tool.toolCallId ?? "")),
 			);
 			flushPanel();
+			// anchorChildren 只剩面板件（spacer+panelBoundSpacer 都是 childAtRow 组件）：
+			// 面板挂回摘要行原位，text 已在各自组件上。
 			if (mounted) {
-				// 正文留在各自的 assistant 消息上，面板挂回摘要行原位。
-				const outside: any[] = [];
-				const panel: any[] = [];
-				for (const child of anchorChildren) {
-					(typeof child?.childAtRow === "function" ? panel : outside).push(child);
-				}
-				for (const child of outside) round.anchor.contentContainer.addChild(child);
-				if (panel.length > 0) mountRoundTail(round, () => panel);
+				if (anchorChildren.length > 0) mountRoundTail(round, () => anchorChildren);
 				else unmountRoundTail(round);
 			} else {
 				unmountRoundTail(round);
@@ -2041,7 +2221,8 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 				// 折叠时工具行被隐藏：abort/error/length 必须挂在摘要外层。
 				appendStopStatus(component, stopStatus);
 			} else {
-				component.contentContainer?.clear?.();
+				// 成员的 text 同样留在自己组件上；中止状态只在 anchor 外层报一次。
+				renderAssistantWithoutThinking(component, { ...message, stopReason: "stop" });
 			}
 		}
 	};
@@ -2125,6 +2306,19 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 		}
 	};
 
+	/**
+	 * 会话已空闲时收尾末尾回合。重建 pass 内仍按顺序并回合（同一 turn 的多条
+	 * 消息要合成一条摘要），只在 pass 结束时对账：会话没在跑，末尾那条就不会
+	 * 再长出内容，停在 Running 是假的。
+	 */
+	const settleTrailingRound = (): void => {
+		if (!sessionIdle()) return;
+		const round = activeRound;
+		if (!round) return;
+		finalizeRound(round);
+		renderRound(round);
+	};
+
 	patch.assistantInstalled = function (this: any, message: any, isStreaming?: boolean) {
 		const self = this as any;
 		// 同 compact-thinking：isStreaming 丢失 → mermaid 流式误渲染来回闪。
@@ -2133,6 +2327,8 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 			return patch.assistantNative.call(this, message, isStreaming);
 		}
 		self.lastMessage = message;
+		// 浏览层副本：不进回合跟踪，按原生方式渲染完整消息。
+		if (isTranscriptComponent(this)) return passThroughAssistant(this, message, isStreaming);
 		trackedAssistantComponents.add(this);
 		if (!patch.active || config.mode !== "compact") {
 			return passThroughAssistant(this, message, isStreaming);
@@ -2143,6 +2339,15 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 
 		const content = Array.isArray(message?.content) ? message.content : [];
 		const hasToolCalls = content.some((item: any) => item?.type === "toolCall");
+		const hasOuterToolCall = content.some(
+			(item: any) => item?.type === "toolCall" && OUTER_TOOLS.has(String(item?.name ?? "")),
+		);
+		const hasInnerToolCall = content.some(
+			(item: any) => item?.type === "toolCall" && !OUTER_TOOLS.has(String(item?.name ?? "")),
+		);
+		const hasThinkingContent = content.some(
+			(item: any) => item?.type === "thinking" && String(item?.thinking ?? "").trim(),
+		);
 		const hasText = content.some(
 			(item: any) => item?.type === "text" && typeof item.text === "string" && item.text.trim(),
 		);
@@ -2150,13 +2355,54 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 
 		if (hasToolCalls) {
 			let round = roundByComponent.get(this);
+			const previousMessage = round?.messages.get(this);
+			const previousHadOuter = Array.isArray(previousMessage?.content)
+				? previousMessage.content.some(
+						(item: any) => item?.type === "toolCall" && OUTER_TOOLS.has(String(item?.name ?? "")),
+					)
+				: false;
 			if (!round) {
-				// 本条消息是否带 text 不是回合边界：pi 流式协议里同一条
-				// assistant 消息会以 text+toolCall、toolCall-only 反复到达。
-				// 只在「组件未挂进任何回合」时并入 activeRound；被用户消息
-				// 隔开（steer/上回合没正文）时由 joinOrCreateRound 收尾另起。
-				round = joinOrCreateRound(this, message);
-				roundByComponent.set(this, round);
+				// 外层行打断摘要段：本条消息带外层调用且可并入的活动回合已有内容时，
+				// 旧回合就地完结（不走静默期）。本条消息自己含 inner 调用或思考才另起一段；
+				// 外层独段（edit-only 消息）不建回合——没有可汇总内容，建段只会挂空摘要行。
+				const joinable = joinableActiveRound(this);
+				if (joinable && hasOuterToolCall) {
+					sealRound(joinable, message?.timestamp);
+					if (hasInnerToolCall || hasThinkingContent) {
+						round = createRound(this, message);
+						roundByComponent.set(this, round);
+						round.messages.set(this, message);
+						if (isUsableTimestamp(message.timestamp) && message.timestamp < round.startedAt) {
+							round.startedAt = message.timestamp;
+						}
+						renderRound(round);
+						return undefined;
+					}
+					// 外层独段：text/thinking 照原生渲染，edit 行由 tool render 外置，没有摘要行。
+					return passThroughAssistant(this, message);
+				}
+				if (hasInnerToolCall || hasThinkingContent) {
+					// 本条消息是否带 text 不是回合边界：pi 流式协议里同一条
+					// assistant 消息会以 text+toolCall、toolCall-only 反复到达。
+					// 只在「组件未挂进任何回合」时并入 activeRound；被用户消息
+					// 隔开（steer/上回合没正文）时由 joinOrCreateRound 收尾另起。
+					round = joinOrCreateRound(this, message);
+					roundByComponent.set(this, round);
+					round.messages.set(this, message);
+					if (isUsableTimestamp(message.timestamp) && message.timestamp < round.startedAt) {
+						round.startedAt = message.timestamp;
+					}
+					renderRound(round);
+					return undefined;
+				}
+				// 外层独段、又没有可并入的活动回合：不建回合，text/工具各归其位。
+				if (activeRound) finishRound(activeRound, message?.timestamp);
+				return passThroughAssistant(this, message);
+			}
+			if (hasOuterToolCall && !previousHadOuter && roundLive(round)) {
+				// 消息入段后流式增长才冒出外层调用（先 thinking 后 toolCall）：
+				// 就地封口所在段，本条消息按消息级归属留在原段，后续消息另起一段。
+				sealRound(round, message?.timestamp);
 			}
 			round.messages.set(this, message);
 			if (isUsableTimestamp(message.timestamp) && message.timestamp < round.startedAt) {
@@ -2169,6 +2415,14 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 		if (hasText) {
 			const round = roundByComponent.get(this);
 			const previousMessage = round?.messages.get(this);
+			// 消息还在流式时正文不是回合边界：同一条消息常常先出正文、再出 toolCall，
+			// 这时收尾会在下一帧另起一条摘要行，一段工作被拆成两条。
+			// 正文先按成员渲染，等消息收尾（isStreaming=false）再判。
+			if (round && previousMessage && self.isStreaming === true) {
+				round.messages.set(this, message);
+				renderRound(round);
+				return undefined;
+			}
 			if (round && previousMessage && (round.anchor !== this || round.messages.size > 1)) {
 				// 最终回答开始后，当前组件恢复原生文本；它已完成的 thinking
 				// 留在上一轮摘要中，避免再次生成独立 Thought 行。
@@ -2219,7 +2473,7 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 	};
 
 	patch.toolInstalledRender = function (this: any, width: number) {
-		if (!patch.active || config.mode !== "compact") {
+		if (!patch.active || config.mode !== "compact" || isTranscriptComponent(this)) {
 			return patch.toolOriginalRender.call(this, width);
 		}
 		const name = String(this.toolName ?? "");
@@ -2248,6 +2502,8 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 	};
 
 	patch.toolInstalledUpdateDisplay = function (this: any) {
+		// 浏览层副本：不受回合展开规则约束，也不进组件跟踪。
+		if (isTranscriptComponent(this)) return patch.toolOriginalUpdateDisplay.call(this);
 		const id = String(this.toolCallId ?? "");
 		if (
 			patch.active &&
@@ -2326,6 +2582,7 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 		sync(ctx: any) {
 			if (!patch.active) return;
 			uiRef = ctx?.ui;
+			if (typeof ctx?.isIdle === "function") idleRef = () => ctx.isIdle() === true;
 			resetRounds();
 			// 始终保持补丁在链上：mode=on/off 走 passThrough，仍写入 lastMessage
 			// 与 tracked 集合，这样 /ccstyle 切回 compact 时不必 /reload。
@@ -2334,6 +2591,7 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 			else hoveredAssistantComponent = undefined;
 			refreshTrackedComponents();
 			sweepOrphanTails();
+			settleTrailingRound();
 		},
 		refresh() {
 			if (!patch.active) return;
@@ -2342,6 +2600,7 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 			if (config.mode !== "compact") hoveredAssistantComponent = undefined;
 			refreshTrackedComponents();
 			sweepOrphanTails();
+			settleTrailingRound();
 		},
 		assertOwnership() {
 			if (!patch.active) return;
@@ -2362,11 +2621,16 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 				}
 			}
 		},
-		settleReplayedRound() {
+		settleIdleRound() {
+			if (!patch.active || config.mode !== "compact") return;
+			settleTrailingRound();
+		},
+		settleFinishedRound() {
 			if (!patch.active || config.mode !== "compact") return;
 			const round = activeRound;
 			if (!round) return;
-			finalizeRound(round); // clears activeRound — capture it first
+			// 走静默期：摘要行当场翻成 Ran for，槽位卡多留一拍再收拢。
+			endRound(round, true);
 			renderRound(round);
 		},
 		shutdown() {

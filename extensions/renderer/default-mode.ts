@@ -6,7 +6,7 @@
  * 生命周期对齐 compact-mode：installDefaultMode → hooks.shutdown。
  */
 import { ToolExecutionComponent } from "@earendil-works/pi-coding-agent";
-import { config, type CompactStyleMode } from "../config/config.ts";
+import { config, isExcludedRenderer, type CompactStyleMode } from "../config/config.ts";
 import {
 	COMPONENT_TOOL_RENDER_MODE,
 	GLOBAL_TOOL_RENDER_PATCH,
@@ -14,23 +14,21 @@ import {
 	TOOL_EXPANDED_BACKGROUND_PATCH,
 } from "../utils/patch-keys.ts";
 import { isToolCallHovered } from "./mouse/hover.ts";
+import { setInjectedKeyText } from "../utils/keybindings.ts";
 import { isLiveToolCall, toolCardBgSlot } from "./tool/tool-state.ts";
 import { getMessageDisplayTheme } from "./tool/message-display.ts";
 import { createCcstyleTool } from "./tool/ccstyle-tool.ts";
 import type { WriteExecutionMetadataStore } from "./tool/diff/index.ts";
 export { shouldRenderRichDiff } from "./tool/ccstyle-tool.ts";
 
-// pi-subagents 等扩展为 Agent 提供专用渲染器，ccstyle 必须保留。
-const DEDICATED_RENDERER_TOOLS = new Set(["Agent"]);
-
-/** 排除名单内且自带 renderer 的工具保留原渲染。 */
+/** 排除名单内且自带 renderer 的工具保留原渲染；excludeRenderers 里的工具也交给原生渲染器。 */
 export function preservesOriginalRenderer(
 	extensionDefinition: any,
 	toolName: string,
 	builtInToolDefinition?: any,
 	excludeRenderers: readonly string[] = config.excludeRenderers,
 ): boolean {
-	if (!excludeRenderers.includes(toolName)) return false;
+	if (!isExcludedRenderer(toolName, excludeRenderers)) return false;
 	return [extensionDefinition, builtInToolDefinition].some(
 		(definition) =>
 			definition?.renderShell === "self" ||
@@ -117,7 +115,6 @@ function shouldGloballyStyleTool(component: any, patch: GlobalToolRenderPatch): 
 	// compact 也复用同一套 ccstyle call/result，避免折叠态工具卡回落到 Pi 原生样式。
 	const useCcstyle =
 		patch.mode() !== "off" &&
-		!DEDICATED_RENDERER_TOOLS.has(toolName) &&
 		!preservesOriginalRenderer(extensionDefinition, toolName, builtInDefinition);
 	component[COMPONENT_TOOL_RENDER_MODE] = useCcstyle;
 	return useCcstyle;
@@ -290,9 +287,13 @@ function installGlobalToolRendering(
 	prototype.getCallRenderer = patch.installed.getCallRenderer;
 	prototype.getResultRenderer = patch.installed.getResultRenderer;
 	// 渲染上下文没有 result。ask_user_question 的标题要报问题数，只能从这里补。
+	// 同时记下 pi 注入的 keyText：工具卡上的展开提示按它显示。
 	patch.getRenderContext = function (this: any, ...args: any[]) {
 		const context = originalGetRenderContext.apply(this, args);
-		if (context && typeof context === "object") context.result = this.result;
+		if (context && typeof context === "object") {
+			context.result = this.result;
+			setInjectedKeyText(context.keyText);
+		}
 		return context;
 	};
 	prototype.getRenderContext = patch.getRenderContext;

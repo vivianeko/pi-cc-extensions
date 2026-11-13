@@ -13,6 +13,8 @@ export type CompactStyleMode = "on" | "compact" | "off";
 export type DiffViewMode = "auto" | "split" | "unified";
 export type DiffIndicatorMode = "bars" | "classic" | "none";
 export type FooterGitStatsMode = "working" | "branch";
+/** window: total context window; compaction: Pi's auto-compaction point; both: compaction point, window in brackets. */
+export type FooterContextLimit = "window" | "compaction" | "both";
 export type FooterTokenRateMode = "average" | "live";
 export type ScrollButtonMode = "dock" | "native";
 
@@ -62,11 +64,13 @@ export type Config = {
 	toolLabelClip: number;
 	useSummaryTitlesAsThinkingTitle: boolean;
 	previewLines: number;
+	/** 思考完成后的折叠预览行数；null = 跟随 previewLines（保持旧行为）。 */
+	completedPreviewLines: number | null;
 	animationIntervalMs: number;
 	showStartupHeader: boolean;
 	/** fullscreen：userMessage 正文首行滚出视口上沿后钉住，直到下一条指令接手。 */
 	stickyUserMessage: boolean;
-	/** fullscreen 回到底部按钮：扩展 dock 行，或 Pi 原生浮层。 */
+	/** fullscreen 回到底部按钮：扩展 dock 行，或 Pi 原生浮层；两者文案相同。 */
 	scrollButtonMode: ScrollButtonMode;
 	enableSessionReference: boolean;
 	enableSubagentAutocomplete: boolean;
@@ -85,12 +89,16 @@ export type Config = {
 	footerTokenRateMode: FooterTokenRateMode;
 	/** 速率芯片是否带 TTFT。关则只显示速率。 */
 	footerTokenRateTtft: boolean;
+	/** 会话累计 token 芯片（累加会话条目的 usage.totalTokens）。默认关。 */
+	footerSessionTokens: boolean;
 	/** ISO 4217 显示币种。USD 时不换算。 */
 	footerCurrency: string;
 	/** 1 单位费用对应的显示币种数量。null 只换符号、不乘倍率。 */
 	footerCurrencyRate: number | null;
 	footerNerdIcons: boolean;
 	footerGitStatsMode: FooterGitStatsMode;
+	/** Denominator of the context chip; compaction = contextWindow − compaction.reserveTokens. */
+	footerContextLimit: FooterContextLimit;
 	footerHiddenKeys: string[];
 	footerLine1Keys: string[];
 	footerLine2Keys: string[];
@@ -104,6 +112,7 @@ const LEGACY_CONFIG_PATH = join(AGENT_DIR, "claude-code-style.json");
 export const DIFF_VIEW_MODES: DiffViewMode[] = ["auto", "split", "unified"];
 export const DIFF_INDICATOR_MODES: DiffIndicatorMode[] = ["bars", "classic", "none"];
 export const FOOTER_GIT_STATS_MODES: FooterGitStatsMode[] = ["working", "branch"];
+export const FOOTER_CONTEXT_LIMITS: FooterContextLimit[] = ["window", "compaction", "both"];
 export const FOOTER_TOKEN_RATE_MODES: FooterTokenRateMode[] = ["average", "live"];
 export const SCROLL_BUTTON_MODES: ScrollButtonMode[] = ["dock", "native"];
 export const DIFF_SPLIT_MIN_WIDTH_VALUES = ["80", "100", "120", "140", "160", "180"];
@@ -119,9 +128,12 @@ export const EXPANDED_OUTPUT_MAX_LINES_VALUES = ["10", "20", "40", "80", "120"];
 /** 工具摘要里 path/command 等输入的折叠字符数；0 = 只按可用宽度截断。 */
 export const TOOL_LABEL_CLIP_VALUES = ["0", "40", "60", "80", "100", "120", "160"];
 export const THINKING_PREVIEW_LINES_VALUES = ["0", "1", "3", "5", "10"];
+/** 完成态思考预览预设；follow = 跟随 previewLines。 */
+export const COMPLETED_THINKING_PREVIEW_LINES_VALUES = ["follow", ...THINKING_PREVIEW_LINES_VALUES];
 export const THINKING_ANIMATION_INTERVAL_VALUES = ["40", "60", "90", "120", "180"];
 /** Tools commonly toggled in excludeRenderers via the settings panel. */
 export const EXCLUDE_RENDERER_CANDIDATES = [
+	"agent",
 	"bash",
 	"powershell",
 	"read",
@@ -149,6 +161,7 @@ export const DEFAULT_CONFIG: Config = {
 	toolLabelClip: 0,
 	useSummaryTitlesAsThinkingTitle: true,
 	previewLines: 3,
+	completedPreviewLines: null,
 	animationIntervalMs: 90,
 	showStartupHeader: true,
 	stickyUserMessage: true,
@@ -165,10 +178,12 @@ export const DEFAULT_CONFIG: Config = {
 	footerTokenRate: true,
 	footerTokenRateMode: "average",
 	footerTokenRateTtft: true,
+	footerSessionTokens: false,
 	footerCurrency: "USD",
 	footerCurrencyRate: null,
 	footerNerdIcons: true,
 	footerGitStatsMode: "working",
+	footerContextLimit: "window",
 	...DEFAULT_FOOTER_CHIP_LAYOUT,
 };
 
@@ -193,6 +208,13 @@ export function pickToolLabelClip(value: unknown): number {
 export function pickPositiveNumber(value: unknown, fallback: number, min = 1): number {
 	const n = typeof value === "number" ? value : typeof value === "string" ? Number(value) : NaN;
 	return Number.isFinite(n) ? Math.max(min, n) : fallback;
+}
+
+/** 思考完成后的预览行数。null（缺失/空/非法）= 跟随 previewLines，保持旧配置行为。 */
+export function pickCompletedPreviewLines(value: unknown): number | null {
+	if (value === undefined || value === null || value === "") return null;
+	const n = typeof value === "number" ? value : typeof value === "string" ? Number(value) : NaN;
+	return Number.isFinite(n) ? Math.max(0, Math.floor(n)) : null;
 }
 
 function normalizeCurrency(value: unknown): string {
@@ -276,6 +298,7 @@ export function normalizeConfig(input: unknown): Config {
 			0,
 			Number.MAX_SAFE_INTEGER,
 		),
+		completedPreviewLines: pickCompletedPreviewLines(source.completedPreviewLines),
 		animationIntervalMs: pickPositiveNumber(
 			source.animationIntervalMs,
 			DEFAULT_CONFIG.animationIntervalMs,
@@ -303,6 +326,7 @@ export function normalizeConfig(input: unknown): Config {
 			DEFAULT_CONFIG.footerTokenRateMode,
 		),
 		footerTokenRateTtft: source.footerTokenRateTtft !== false,
+		footerSessionTokens: source.footerSessionTokens === true,
 		footerCurrency: normalizeCurrency(source.footerCurrency),
 		footerCurrencyRate: normalizeFooterCurrencyRate(source.footerCurrencyRate),
 		footerNerdIcons: source.footerNerdIcons !== false,
@@ -310,6 +334,11 @@ export function normalizeConfig(input: unknown): Config {
 			source.footerGitStatsMode,
 			FOOTER_GIT_STATS_MODES,
 			DEFAULT_CONFIG.footerGitStatsMode,
+		),
+		footerContextLimit: pickEnum(
+			source.footerContextLimit,
+			FOOTER_CONTEXT_LIMITS,
+			DEFAULT_CONFIG.footerContextLimit,
 		),
 		...normalizeFooterChipLayout(source),
 	};
@@ -319,6 +348,7 @@ export function getCompactThinkingConfig(source: Config = config): CompactThinki
 	return {
 		useSummaryTitlesAsThinkingTitle: source.useSummaryTitlesAsThinkingTitle,
 		previewLines: source.previewLines,
+		completedPreviewLines: source.completedPreviewLines,
 		animationIntervalMs: source.animationIntervalMs,
 	};
 }
@@ -339,6 +369,43 @@ export function formatExcludeRenderers(names: readonly string[]): string {
 	return names.length === 0 ? "none" : names.join(", ");
 }
 
+/** excludeRenderers 与运行时工具名按大小写不敏感匹配（如候选 "agent" 对上 pi-subagents 的 "Agent"）。 */
+export function isExcludedRenderer(
+	toolName: string,
+	excludeRenderers: readonly string[] = config.excludeRenderers,
+): boolean {
+	const key = toolName.toLowerCase();
+	return excludeRenderers.some((name) => name.toLowerCase() === key);
+}
+
+/** 写入名单时去掉同名异大小写项，再按 id 写入，避免 agent/Agent 并存。 */
+export function withExcludeRendererToggle(
+	excludeRenderers: readonly string[],
+	id: string,
+	exclude: boolean,
+): string[] {
+	const key = id.toLowerCase();
+	const next = excludeRenderers.filter((name) => name.toLowerCase() !== key);
+	if (exclude) next.push(id);
+	return [...new Set(next)].sort((a, b) => a.localeCompare(b));
+}
+
+/** 面板候选：内置候选与用户名单按大小写不敏感合并，保留先出现的写法（候选在前，仍是 agent）。 */
+export function mergeExcludeRendererCandidates(
+	names: readonly string[],
+	candidates: readonly string[] = EXCLUDE_RENDERER_CANDIDATES,
+): string[] {
+	const seen = new Set<string>();
+	const merged: string[] = [];
+	for (const name of [...candidates, ...names]) {
+		const key = name.toLowerCase();
+		if (seen.has(key)) continue;
+		seen.add(key);
+		merged.push(name);
+	}
+	return merged.sort((a, b) => a.localeCompare(b));
+}
+
 export function formatConfigStatus(source: Config = config): string {
 	return [
 		`mode=${source.mode}`,
@@ -355,6 +422,7 @@ export function formatConfigStatus(source: Config = config): string {
 		`toolLabelClip=${source.toolLabelClip}`,
 		`thinkingTitle=${source.useSummaryTitlesAsThinkingTitle ? "summary" : "default"}`,
 		`thinkingPreview=${source.previewLines}`,
+		`thinkingPreviewDone=${source.completedPreviewLines ?? "follow"}`,
 		`thinkingAnimation=${source.animationIntervalMs}ms`,
 		`startupHeader=${source.showStartupHeader ? "on" : "off"}`,
 		`stickyUserMessage=${source.stickyUserMessage ? "on" : "off"}`,
@@ -371,10 +439,12 @@ export function formatConfigStatus(source: Config = config): string {
 		`footerTokenRate=${source.footerTokenRate ? "on" : "off"}`,
 		`footerTokenRateMode=${source.footerTokenRateMode}`,
 		`footerTokenRateTtft=${source.footerTokenRateTtft ? "on" : "off"}`,
+		`footerSessionTokens=${source.footerSessionTokens ? "on" : "off"}`,
 		`footerCurrency=${source.footerCurrency}`,
 		`footerRate=${source.footerCurrencyRate ?? "-"}`,
 		`footerIcons=${source.footerNerdIcons ? "nerd" : "plain"}`,
 		`footerGitStats=${source.footerGitStatsMode}`,
+		`footerContextLimit=${source.footerContextLimit}`,
 		formatFooterChipSummary(source),
 	].join(" · ");
 }
