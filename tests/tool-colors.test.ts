@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import test, { after } from "node:test";
 import { initTheme, ToolExecutionComponent } from "@earendil-works/pi-coding-agent";
 import { Container, foregroundAnsi, parseColor } from "@earendil-works/pi-tui";
@@ -22,8 +23,10 @@ const { createCcstyleTool } = await import("../extensions/renderer/tool/ccstyle-
 const { WriteExecutionMetadataStore } = await import("../extensions/renderer/tool/diff/index.ts");
 const { showCcstylePanel } = await import("../extensions/config/panel.ts");
 const { installToolGrouping } = await import("../extensions/renderer/tool/grouping.ts");
+const { installDefaultMode } = await import("../extensions/renderer/default-mode.ts");
 const { withToolColors } = await import("../extensions/renderer/tool/tool-colors.ts");
-const { theme, setTerminalColors } = await import(
+const { resolveDiffPalette } = await import("../extensions/renderer/tool/diff/diff-palette.ts");
+const { theme, setTerminalColors, loadThemeFromPath } = await import(
 	new URL(
 		"./modes/interactive/theme/theme.js",
 		import.meta.resolve("@earendil-works/pi-coding-agent"),
@@ -88,12 +91,20 @@ test("CC colors follow live theme appearance for tool statuses and edit/write di
 			const originalColors = { ...theme.colors };
 			const green = expectedAnsi(appearance, "green");
 			const red = expectedAnsi(appearance, "red");
+			const ccTheme = loadThemeFromPath(
+				fileURLToPath(new URL(`../themes/cc-${appearance}.json`, import.meta.url)),
+				"truecolor",
+			);
+			const diffBackgrounds = resolveDiffPalette(ccTheme);
 			assert.ok(renderTool("bash").includes(`${green}✓`), `${appearance} success icon`);
 			assert.ok(renderTool("bash", true).includes(`${red}✗`), `${appearance} error icon`);
 			for (const name of ["edit", "write"]) {
 				const output = renderTool(name);
 				assert.ok(output.includes(green), `${appearance} ${name} additions`);
 				assert.ok(output.includes(red), `${appearance} ${name} deletions`);
+				for (const [role, ansi] of Object.entries(diffBackgrounds)) {
+					assert.ok(output.includes(ansi), `${appearance} ${name} ${role} matches CC`);
+				}
 				assert.match(output, /const/);
 			}
 			const view = withToolColors(theme);
@@ -111,6 +122,50 @@ test("CC colors follow live theme appearance for tool statuses and edit/write di
 			assert.deepEqual(theme.colors, originalColors, "the underlying theme is never modified");
 		}
 	} finally {
+		Object.assign(config, original);
+	}
+});
+
+test("the native tool component receives CC diff backgrounds without recoloring its card", () => {
+	const original = { ...config };
+	Object.assign(config, { mode: "on", toolColorTheme: "cc", diffViewMode: "unified" });
+	const hooks = installDefaultMode(new WriteExecutionMetadataStore());
+	try {
+		for (const appearance of ["dark", "light"]) {
+			const light = appearance === "light";
+			setTerminalColors({
+				background: { r: light ? 255 : 16, g: light ? 255 : 16, b: light ? 255 : 16 },
+				foreground: { r: light ? 24 : 224, g: light ? 24 : 224, b: light ? 24 : 224 },
+			});
+			initTheme("system");
+			const originalBackground = theme.getBgAnsi("toolSuccessBg");
+			const component = new ToolExecutionComponent(
+				"edit",
+				`native-${appearance}`,
+				{ path: "sample.ts", edits: [{ oldText: "const x = 1;", newText: "const x = 2;" }] },
+				{},
+				undefined,
+				{ theme, requestRender() {} } as any,
+				process.cwd(),
+			);
+			component.updateResult({
+				content: [{ type: "text", text: "Finished" }],
+				details: { diff: "@@ -1 +1 @@\n-const x = 1;\n+const x = 2;" },
+				isError: false,
+			});
+			const output = component.render(100).join("\n");
+			const ccTheme = loadThemeFromPath(
+				fileURLToPath(new URL(`../themes/cc-${appearance}.json`, import.meta.url)),
+				"truecolor",
+			);
+			for (const [role, ansi] of Object.entries(resolveDiffPalette(ccTheme))) {
+				assert.ok(output.includes(ansi), `${appearance} native ${role} matches CC`);
+			}
+			assert.equal(theme.getBgAnsi("toolSuccessBg"), originalBackground);
+			assert.equal(withToolColors(theme).getBgAnsi("toolSuccessBg"), originalBackground);
+		}
+	} finally {
+		hooks.shutdown();
 		Object.assign(config, original);
 	}
 });

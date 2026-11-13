@@ -6,6 +6,7 @@ import {
 	type DisplayConfigInput,
 } from "./diff-renderer.ts";
 import { DEFAULT_TOOL_DISPLAY_CONFIG } from "../../../config/config.ts";
+import { withToolColors } from "../tool-colors.ts";
 import { patchRegistry, WRITE_OWNERSHIP_SLOT } from "../../../utils/patch-keys.ts";
 import { executeWriteWithMetadata, WriteExecutionMetadataStore } from "./write-execution.ts";
 
@@ -43,6 +44,7 @@ export function renderRichToolResult(
 	displayConfig: DisplayConfigInput = DEFAULT_TOOL_DISPLAY_CONFIG,
 ): any | undefined {
 	if (options?.isPartial || options?.isError || context?.isError) return undefined;
+	theme = withToolColors(theme, "diff");
 	const expanded = options?.expanded === true || context?.expanded === true;
 	const filePath = context?.args?.file_path ?? context?.args?.path;
 	if (toolName === "edit") {
