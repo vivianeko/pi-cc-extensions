@@ -2,6 +2,7 @@ import type { Theme, ThemeBg, ThemeColor } from "@earendil-works/pi-coding-agent
 import { backgroundAnsi, foregroundAnsi, parseColor } from "@earendil-works/pi-tui";
 import { readFileSync } from "node:fs";
 import { config } from "../../config/config.ts";
+import type { DiffPalette } from "./diff/diff-palette.ts";
 
 function loadPalette(appearance: "dark" | "light") {
 	let json;
@@ -17,6 +18,17 @@ function loadPalette(appearance: "dark" | "light") {
 		error: parseColor(json.vars[json.colors.error] ?? json.colors.error),
 		toolSuccessBg: parseColor(json.vars[json.colors.toolSuccessBg] ?? json.colors.toolSuccessBg),
 		toolErrorBg: parseColor(json.vars[json.colors.toolErrorBg] ?? json.colors.toolErrorBg),
+		diff:
+			appearance === "dark"
+				? {
+						addRowBg: parseColor(json.vars.diffAdded),
+						removeRowBg: parseColor(json.vars.diffRemoved),
+						addEmphasisBg: parseColor(json.vars.diffAddedWord),
+						removeEmphasisBg: parseColor(json.vars.diffRemovedWord),
+						addDecoration: parseColor(json.vars.diffAddedDecoration),
+						removeDecoration: parseColor(json.vars.diffRemovedDecoration),
+					}
+				: undefined,
 	};
 }
 
@@ -36,7 +48,11 @@ export function withToolColors<T extends Theme>(theme: T, scope: "tool" | "diff"
 		else if (token === "error" || token === "toolDiffRemoved") role = "error";
 		else return undefined;
 		const palette = palettes[theme.appearance === "light" ? "light" : "dark"];
-		return foregroundAnsi(palette[role], theme.getColorMode?.() ?? "truecolor");
+		const color =
+			scope === "diff" && palette.diff
+				? palette.diff[role === "success" ? "addDecoration" : "removeDecoration"]
+				: palette[role];
+		return foregroundAnsi(color, theme.getColorMode?.() ?? "truecolor");
 	};
 	const overrideBackgroundAnsi = (token: ThemeBg): string | undefined => {
 		if (scope !== "diff" || config.mode === "off" || config.toolColorTheme !== "cc")
@@ -46,6 +62,21 @@ export function withToolColors<T extends Theme>(theme: T, scope: "tool" | "diff"
 		return backgroundAnsi(palette[token], theme.getColorMode?.() ?? "truecolor");
 	};
 	const view = Object.create(theme, {
+		getDiffPalette: {
+			value: (): DiffPalette | undefined => {
+				if (scope !== "diff" || config.mode === "off" || config.toolColorTheme !== "cc")
+					return undefined;
+				const palette = palettes[theme.appearance === "light" ? "light" : "dark"].diff;
+				if (!palette) return undefined;
+				const mode = theme.getColorMode?.() ?? "truecolor";
+				return {
+					addRowBgAnsi: backgroundAnsi(palette.addRowBg, mode),
+					removeRowBgAnsi: backgroundAnsi(palette.removeRowBg, mode),
+					addEmphasisBgAnsi: backgroundAnsi(palette.addEmphasisBg, mode),
+					removeEmphasisBgAnsi: backgroundAnsi(palette.removeEmphasisBg, mode),
+				};
+			},
+		},
 		fg: {
 			value: (token: ThemeColor, text: string) => {
 				const ansi = overrideAnsi(token);

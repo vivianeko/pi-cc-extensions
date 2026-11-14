@@ -16,6 +16,7 @@ export interface DiffTheme {
 	bold?(text: string): string;
 	getFgAnsi?(color: string): string;
 	getBgAnsi?(color: string): string;
+	getDiffPalette?(): DiffPalette | undefined;
 }
 
 export interface RgbColor {
@@ -274,6 +275,8 @@ export function readThemeAnsi(
 }
 
 export function resolveDiffPalette(theme: DiffTheme): DiffPalette {
+	const exact = theme.getDiffPalette?.();
+	if (exact) return exact;
 	const fallbackBg = parseAnsiColorCode(readThemeAnsi(theme, "bg", "toolPendingBg")) ??
 		parseAnsiColorCode(readThemeAnsi(theme, "bg", "userMessageBg")) ?? { r: 32, g: 35, b: 42 };
 	// 新增行/删除行的文字和底色统一取 success、error，与工具标题、footer 计数同源。

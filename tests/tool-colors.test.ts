@@ -64,6 +64,45 @@ function renderTool(name: string, isError = false): string {
 	).join("\n");
 }
 
+test("dark CC diffs match Claude's diff renderer backgrounds and decorations without changing the theme", () => {
+	const original = { ...config };
+	Object.assign(config, { mode: "on", toolColorTheme: "cc" });
+	try {
+		initTheme("dark");
+		const before = { ...theme.colors };
+		assert.deepEqual(resolveDiffPalette(withToolColors(theme, "diff")), {
+			addRowBgAnsi: "\x1b[48;2;2;40;0m",
+			removeRowBgAnsi: "\x1b[48;2;61;1;0m",
+			addEmphasisBgAnsi: "\x1b[48;2;4;71;0m",
+			removeEmphasisBgAnsi: "\x1b[48;2;92;2;0m",
+		});
+		const diff = withToolColors(theme, "diff");
+		assert.equal(diff.getFgAnsi("success"), "\x1b[38;2;80;200;80m");
+		assert.equal(diff.getFgAnsi("error"), "\x1b[38;2;220;90;90m");
+		assert.equal(withToolColors(theme).getFgAnsi("success"), expectedAnsi("dark", "green"));
+		assert.equal(withToolColors(theme).getFgAnsi("error"), expectedAnsi("dark", "red"));
+		assert.notDeepEqual(
+			resolveDiffPalette(withToolColors(theme)),
+			resolveDiffPalette(withToolColors(theme, "diff")),
+		);
+		config.mode = "off";
+		assert.deepEqual(resolveDiffPalette(withToolColors(theme, "diff")), resolveDiffPalette(theme));
+		assert.deepEqual(theme.colors, before);
+	} finally {
+		Object.assign(config, original);
+	}
+});
+
+test("only CC Dark is exposed as a selectable bundled theme", () => {
+	const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+	assert.deepEqual(manifest.pi.themes, ["./themes/cc-dark.json"]);
+	for (const name of ["cc-dark-hc", "cc-light-hc"]) {
+		assert.throws(() => readFileSync(new URL(`../themes/${name}.json`, import.meta.url)), {
+			code: "ENOENT",
+		});
+	}
+});
+
 test("tool color configuration is opt-in, validated, and visible in status", () => {
 	assert.equal(normalizeConfig({}).toolColorTheme, "theme");
 	assert.equal(normalizeConfig({ toolColorTheme: "cc" }).toolColorTheme, "cc");
@@ -95,13 +134,19 @@ test("CC colors follow live theme appearance for tool statuses and edit/write di
 				fileURLToPath(new URL(`../themes/cc-${appearance}.json`, import.meta.url)),
 				"truecolor",
 			);
-			const diffBackgrounds = resolveDiffPalette(ccTheme);
+			const diffBackgrounds = resolveDiffPalette(withToolColors(ccTheme, "diff"));
 			assert.ok(renderTool("bash").includes(`${green}✓`), `${appearance} success icon`);
 			assert.ok(renderTool("bash", true).includes(`${red}✗`), `${appearance} error icon`);
 			for (const name of ["edit", "write"]) {
 				const output = renderTool(name);
-				assert.ok(output.includes(green), `${appearance} ${name} additions`);
-				assert.ok(output.includes(red), `${appearance} ${name} deletions`);
+				assert.ok(
+					output.includes(light ? green : "\x1b[38;2;80;200;80m"),
+					`${appearance} ${name} additions`,
+				);
+				assert.ok(
+					output.includes(light ? red : "\x1b[38;2;220;90;90m"),
+					`${appearance} ${name} deletions`,
+				);
 				for (const [role, ansi] of Object.entries(diffBackgrounds)) {
 					assert.ok(output.includes(ansi), `${appearance} ${name} ${role} matches CC`);
 				}
@@ -158,7 +203,9 @@ test("the native tool component receives CC diff backgrounds without recoloring 
 				fileURLToPath(new URL(`../themes/cc-${appearance}.json`, import.meta.url)),
 				"truecolor",
 			);
-			for (const [role, ansi] of Object.entries(resolveDiffPalette(ccTheme))) {
+			for (const [role, ansi] of Object.entries(
+				resolveDiffPalette(withToolColors(ccTheme, "diff")),
+			)) {
 				assert.ok(output.includes(ansi), `${appearance} native ${role} matches CC`);
 			}
 			assert.equal(theme.getBgAnsi("toolSuccessBg"), originalBackground);
