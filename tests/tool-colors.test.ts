@@ -64,21 +64,21 @@ function renderTool(name: string, isError = false): string {
 	).join("\n");
 }
 
-test("dark CC diffs match GitHub backgrounds and decorations without changing the theme", () => {
+test("dark CC diffs match shared backgrounds and decorations without changing the theme", () => {
 	const original = { ...config };
 	Object.assign(config, { mode: "on", toolColorTheme: "cc" });
 	try {
 		initTheme("dark");
 		const before = { ...theme.colors };
 		assert.deepEqual(resolveDiffPalette(withToolColors(theme, "diff")), {
-			addRowBgAnsi: "\x1b[48;2;21;37;31m",
-			removeRowBgAnsi: "\x1b[48;2;39;23;29m",
-			addEmphasisBgAnsi: "\x1b[48;2;31;87;46m",
-			removeEmphasisBgAnsi: "\x1b[48;2;123;47;46m",
+			addRowBgAnsi: "\x1b[48;2;30;46;30m",
+			removeRowBgAnsi: "\x1b[48;2;50;30;30m",
+			addEmphasisBgAnsi: "\x1b[48;2;49;94;49m",
+			removeEmphasisBgAnsi: "\x1b[48;2;129;59;59m",
 		});
 		const diff = withToolColors(theme, "diff");
-		assert.equal(diff.getFgAnsi("success"), "\x1b[38;2;63;185;80m");
-		assert.equal(diff.getFgAnsi("error"), "\x1b[38;2;248;81;73m");
+		assert.equal(diff.getFgAnsi("success"), "\x1b[38;2;88;201;88m");
+		assert.equal(diff.getFgAnsi("error"), "\x1b[38;2;237;112;112m");
 		assert.equal(withToolColors(theme).getFgAnsi("success"), expectedAnsi("dark", "green"));
 		assert.equal(withToolColors(theme).getFgAnsi("error"), expectedAnsi("dark", "red"));
 		assert.notDeepEqual(
@@ -97,9 +97,9 @@ test("only CC Dark is exposed as a selectable bundled theme", () => {
 	const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 	assert.deepEqual(manifest.pi.themes, ["./themes/cc-dark.json"]);
 	const palette = JSON.parse(readFileSync(new URL("../themes/cc-dark.json", import.meta.url), "utf8"));
-	assert.equal(palette.colors.userMessageBg, "#343434");
+	assert.equal(palette.colors.userMessageBg, "#383838");
 	for (const token of ["toolPendingBg", "toolSuccessBg", "toolErrorBg"]) {
-		assert.equal(palette.colors[token], "#2e2e2e");
+		assert.equal(palette.colors[token], "#323232");
 	}
 	for (const name of ["cc-dark-hc", "cc-light-hc"]) {
 		assert.throws(() => readFileSync(new URL(`../themes/${name}.json`, import.meta.url)), {
@@ -145,11 +145,11 @@ test("CC colors follow live theme appearance for tool statuses and edit/write di
 			for (const name of ["edit", "write"]) {
 				const output = renderTool(name);
 				assert.ok(
-					output.includes(light ? green : "\x1b[38;2;63;185;80m"),
+					output.includes(light ? green : "\x1b[38;2;88;201;88m"),
 					`${appearance} ${name} additions`,
 				);
 				assert.ok(
-					output.includes(light ? red : "\x1b[38;2;248;81;73m"),
+					output.includes(light ? red : "\x1b[38;2;237;112;112m"),
 					`${appearance} ${name} deletions`,
 				);
 				for (const [role, ansi] of Object.entries(diffBackgrounds)) {
