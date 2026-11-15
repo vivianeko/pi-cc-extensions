@@ -25,6 +25,7 @@ const { showCcstylePanel } = await import("../extensions/config/panel.ts");
 const { installToolGrouping } = await import("../extensions/renderer/tool/grouping.ts");
 const { installDefaultMode } = await import("../extensions/renderer/default-mode.ts");
 const { withToolColors } = await import("../extensions/renderer/tool/tool-colors.ts");
+const { renderHeaderLines } = await import("../extensions/feature/shell/startup-header.ts");
 const { resolveDiffPalette } = await import("../extensions/renderer/tool/diff/diff-palette.ts");
 const { theme, setTerminalColors, loadThemeFromPath } = await import(
 	new URL(
@@ -105,6 +106,44 @@ test("only CC Dark is exposed as a selectable bundled theme", () => {
 		assert.throws(() => readFileSync(new URL(`../themes/${name}.json`, import.meta.url)), {
 			code: "ENOENT",
 		});
+	}
+});
+
+test("CC Dark uses Silver UI accents without recoloring syntax or panels", () => {
+	const current = loadThemeFromPath(
+		fileURLToPath(new URL("../themes/cc-dark.json", import.meta.url)),
+		"truecolor",
+	);
+	for (const token of [
+		"accent", "borderAccent", "customMessageLabel", "mdLink", "mdCode",
+		"thinkingLow", "thinkingMedium",
+	] as const) {
+		assert.equal(current.getFgAnsi(token), "\x1b[38;2;166;197;209m", token);
+	}
+	for (const token of ["mdHeading", "mdListBullet", "thinkingHigh", "thinkingXhigh", "thinkingMax"] as const) {
+		assert.equal(current.getFgAnsi(token), "\x1b[38;2;233;238;241m", token);
+	}
+	for (const token of ["border", "scrollbarThumb", "mdCodeBlockBorder", "mdQuoteBorder", "mdHr"] as const) {
+		assert.equal(current.getFgAnsi(token), "\x1b[38;2;99;113;123m", token);
+	}
+	for (const token of ["borderMuted", "scrollbarTrack"] as const) {
+		assert.equal(current.getFgAnsi(token), "\x1b[38;2;130;142;149m", token);
+	}
+	assert.equal(current.getBgAnsi("selectedBg"), "\x1b[48;2;60;72;81m");
+	assert.equal(current.getFgAnsi("syntaxString"), "\x1b[38;2;165;214;255m");
+	assert.equal(current.getFgAnsi("syntaxNumber"), "\x1b[38;2;121;192;255m");
+	assert.equal(current.getBgAnsi("userMessageBg"), "\x1b[48;2;56;56;56m");
+	assert.equal(current.getBgAnsi("toolSuccessBg"), "\x1b[48;2;50;50;50m");
+	assert.equal(current.getBgAnsi("customMessageBg"), "\x1b[48;2;22;35;58m");
+	for (const width of [40, 120]) {
+		const output = renderHeaderLines(width, current).join("\n");
+		if (width >= 48) {
+			assert.ok(output.includes("\x1b[38;2;166;197;209m"), "startup header must use Silver");
+		}
+		for (const match of output.matchAll(/\x1b\[38;2;(\d+);(\d+);(\d+)m/g)) {
+			const channels = match.slice(1).map(Number);
+			assert.ok(Math.max(...channels) - Math.min(...channels) <= 50, "startup logo and text must retain Silver's muted colors");
+		}
 	}
 });
 
