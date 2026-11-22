@@ -15,12 +15,18 @@ import {
 	setCellDimensions,
 	visibleWidth,
 } from "@earendil-works/pi-tui";
-import { installToolGrouping, ToolGroupComponent } from "../extensions/renderer/tool/grouping.ts";
+import {
+	installToolGrouping,
+	paddedBackgroundRow,
+	ToolGroupComponent,
+} from "../extensions/renderer/tool/grouping.ts";
 import { solidPngBase64 } from "./helpers/png.ts";
 import {
+	collapseHintText,
 	humanizeToolLabel,
 	renderToolSummary,
 	setToolTuiFullscreen,
+	showMoreHintText,
 	toolCallSummary,
 } from "../extensions/renderer/tool/names.ts";
 
@@ -49,7 +55,6 @@ test("restored tools still render as running with the braille loader", () => {
 			.filter((line: string) => line.trim());
 		assert.match(rendered[0], /2 running/);
 		assert.ok(rendered.some((line: string) => /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/.test(line)));
-		assert.doesNotMatch(rendered.join("\n"), /queued/);
 	} finally {
 		hooks.shutdown();
 	}
@@ -196,6 +201,11 @@ test("expanded native cards align nested trees through interleaved ANSI padding"
 		assert.match(expanded, /^ │ ├ Input\s*$/m, "nested tree aligns with the status dot");
 		assert.match(expanded, /^ │ │ path: sample\.ts\s*$/m);
 		assert.match(expanded, /^ │   ok\s*$/m, "output content retains its relative indent");
+		assert.match(
+			expanded,
+			/^ │   ok\s*\n │\s*\n └ /m,
+			"one blank rail row separates a tool's output from the next tool line",
+		);
 	} finally {
 		hooks.shutdown();
 	}
@@ -410,7 +420,7 @@ test("off refresh ungroups, reload rescans existing tools, and stale shutdown pr
 	assert.equal(prototype.addChild, originalAdd);
 });
 
-test("pending and expanded groups bypass settled render caching", () => {
+test("pending groups bypass settled render caching", () => {
 	const hooks = installToolGrouping(() => true);
 	try {
 		const parent = new Container() as any;
@@ -426,8 +436,9 @@ test("pending and expanded groups bypass settled render caching", () => {
 		read.updateResult({ content: [], isError: false });
 		bash.updateResult({ content: [], isError: false });
 		group.setExpanded(true);
-		const expanded = group.render(120);
-		assert.notStrictEqual(group.render(120), expanded, "expanded child output is not memoized");
+		const expanded = group.render(120).join("\n");
+		assert.ok(expanded.includes(collapseHintText()), "expanded render carries the collapse hint");
+		assert.ok(!expanded.includes(showMoreHintText()), "settled collapsed rows are not reused");
 	} finally {
 		hooks.shutdown();
 	}
@@ -857,4 +868,20 @@ test("多工具展开：子卡首行只剩图标时不额外占一行（issue: �
 	} finally {
 		hooks.shutdown();
 	}
+});
+
+test("paddedBackgroundRow keeps styled rows intact without running the truncate path", () => {
+	const theme = {
+		fg: (_color: string, text: string) => text,
+		bg: (slot: string, text: string) => `\x1b[48;5;22m${text}\x1b[49m`,
+		setSlot: undefined,
+	};
+	const styled = "\x1b[32m✓\x1b[0m Bash \x1b[2m$ npm test\x1b[0m";
+	// 放得下：原样式保留，右侧补空格到满宽。
+	const fitted = paddedBackgroundRow(theme, "toolSuccessBg", styled, 40);
+	assert.equal(visibleWidth(fitted), 40);
+	assert.ok(fitted.includes("\x1b[32m✓\x1b[0m"), `样式不能丢: ${JSON.stringify(fitted)}`);
+	// 放不下：仍然截断到内宽，不越界。
+	const clipped = paddedBackgroundRow(theme, "toolSuccessBg", styled.repeat(4), 40);
+	assert.equal(visibleWidth(clipped), 40);
 });

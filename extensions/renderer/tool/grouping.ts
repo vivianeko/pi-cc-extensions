@@ -252,7 +252,11 @@ export function paddedBackgroundRow(
 	bgAnsiOverride?: string,
 ): string {
 	const innerWidth = Math.max(0, width - 2);
-	const clipped = truncateToWidth(stripBackgroundAnsi(content), innerWidth, "");
+	const plain = stripBackgroundAnsi(content);
+	// 放得下就不走 truncateToWidth：它在未超宽时原样返回，但含 SGR 的行要逐 grapheme
+	// 走慢路径（约 30us/行），展开面板每帧逐行铺底色时这里是主要开销。
+	const clipped =
+		visibleWidth(plain) <= innerWidth ? plain : truncateToWidth(plain, innerWidth, "");
 	const row = ` ${clipped}${" ".repeat(Math.max(0, innerWidth - visibleWidth(clipped)))} `;
 	const bgAnsi = bgAnsiOverride || backgroundAnsi(theme, slot);
 	const stable = bgAnsi ? row.replace(/\x1b\[(?:0)?m/g, (reset) => reset + bgAnsi) : row;
@@ -459,9 +463,20 @@ function collapsedGroupLine(
 	return truncateToWidth(`${prefix}${item.summary(room, theme)}`, rowWidth, "");
 }
 
-/** 末项结尾的尾随空行不计入卡高（内联图片的占位行除外，见 contentRowRange）。 */
+/** 行内只有树线和空白：渲染出来的空 rail 行，本身就是一个间隔行。 */
+function isBlankRail(line: string): boolean {
+	return /^[\s│]*$/.test(stripAnsi(line));
+}
+
+/**
+ * 项与项之间留一行空行，把上一项的 Output 和下一项的工具行隔开；末项不加。
+ * 项自己已经用空 rail 行收尾的（子代理通知卡），不再叠第二行。
+ * 末项结尾的尾随空行不计入卡高（内联图片的占位行除外，见 contentRowRange）。
+ */
 function panelRows(rows: string[], last: boolean): string[] {
-	if (!last) return rows;
+	if (!last) {
+		return rows.length && isBlankRail(rows[rows.length - 1]) ? rows : [...rows, ""];
+	}
 	const end = Math.max(1, contentRowRange(rows).last + 1);
 	return end >= rows.length ? rows : rows.slice(0, end);
 }

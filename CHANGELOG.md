@@ -1,5 +1,50 @@
 # Changelog
 
+## [1.0.21]
+
+### 新增功能 / New Features
+
+- Markdown 表格可整表复制为 TSV、CSV 或 Markdown，只在全屏助手正文里出现；默认关闭。（#102，by @tarnish233）
+  Markdown tables can be copied whole as TSV, CSV or Markdown in the fullscreen assistant body; off by default. (#102, by @tarnish233)
+
+### 修复 / Fixed
+
+- 表格复制的边界交互与悬停绘制收紧，复制范围不再越界。（#102，by @tarnish233）
+  Table copy edges and hover drawing are tightened, so the copy range no longer overflows. (#102, by @tarnish233)
+
+## [1.0.20]
+
+### 新增功能 / New Features
+
+- 回合摘要的完成时刻带上日期，跨天也分得清。
+  Round summaries now show the date with the completion time, so days stay distinguishable.
+
+### 修复 / Fixed
+
+- 展开卡的底色面板里滚动不再掉帧：内容没变时复用上一帧的行。
+  Scrolling inside an expanded card no longer stutters: unchanged rows are reused.
+- 回合里冒出外层工具时摘要立即封口，计数不再跨 ask 累加。
+  A round summary now seals as soon as an outer tool appears, so counts no longer span an ask command.
+
+## [1.0.19]
+
+### 新增功能 / New Features
+
+- 回合摘要末尾追加完成时刻，显示为 `done 6:51 PM`；重新打开会话仍是当时的时间。（#82，by @tarnish233）
+  Round summaries now end with the completion time as `done 6:51 PM`, and keep the original time when the session is reopened. (#82, by @tarnish233)
+- 回合摘要把 write 并入 edit 计数，同一文件先写再改只算一次。
+  Round summaries count writes together with edits, so writing and then editing one file counts once.
+
+### 体验优化 / Improvements
+
+- 展开卡里工具之间留一行空行，各段贴得更清楚。
+  Tool blocks in expanded cards get a blank row between them, so each section stands out.
+
+### 修复 / Fixed
+
+- `/new`、`/reload` 重置输入框后不再写回旧编辑器，前缀等设置按重置后的状态生效。
+  After `/new` or `/reload` resets the editor, the old editor is no longer written back, so the prompt prefix and other settings follow the reset state.
+
 ## [1.0.18]
 
 ### 变更 / Changed
