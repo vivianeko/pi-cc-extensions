@@ -98,9 +98,9 @@ test("only CC Dark is exposed as a selectable bundled theme", () => {
 	const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 	assert.deepEqual(manifest.pi.themes, ["./themes/cc-dark.json"]);
 	const palette = JSON.parse(readFileSync(new URL("../themes/cc-dark.json", import.meta.url), "utf8"));
-	assert.equal(palette.colors.userMessageBg, "#383838");
+	assert.equal(palette.colors.userMessageBg, "#33373c");
 	for (const token of ["toolPendingBg", "toolSuccessBg", "toolErrorBg"]) {
-		assert.equal(palette.colors[token], "#323232");
+		assert.equal(palette.colors[token], "#2d3136");
 	}
 	for (const name of ["cc-dark-hc", "cc-light-hc"]) {
 		assert.throws(() => readFileSync(new URL(`../themes/${name}.json`, import.meta.url)), {
@@ -132,8 +132,8 @@ test("CC Dark uses Silver UI accents without recoloring syntax or panels", () =>
 	assert.equal(current.getBgAnsi("selectedBg"), "\x1b[48;2;60;72;81m");
 	assert.equal(current.getFgAnsi("syntaxString"), "\x1b[38;2;165;214;255m");
 	assert.equal(current.getFgAnsi("syntaxNumber"), "\x1b[38;2;121;192;255m");
-	assert.equal(current.getBgAnsi("userMessageBg"), "\x1b[48;2;56;56;56m");
-	assert.equal(current.getBgAnsi("toolSuccessBg"), "\x1b[48;2;50;50;50m");
+	assert.equal(current.getBgAnsi("userMessageBg"), "\x1b[48;2;51;55;60m");
+	assert.equal(current.getBgAnsi("toolSuccessBg"), "\x1b[48;2;45;49;54m");
 	assert.equal(current.getBgAnsi("customMessageBg"), "\x1b[48;2;22;35;58m");
 	for (const width of [40, 120]) {
 		const output = renderHeaderLines(width, current).join("\n");
